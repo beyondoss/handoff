@@ -104,8 +104,15 @@ pub enum Action {
     /// Let N run on unsupervised: it is left to become the incumbent by
     /// itself. Used only when O is gone, so killing N would leave nothing.
     ReleaseChild,
-    /// Hand N to the caller; it is now the new incumbent.
+    /// Hand N to the caller; the handoff is committed to it.
     DisarmChild,
+    /// Wait until some process answers `Hello` as the incumbent on the control
+    /// socket, for at most a bound shorter than O's own takeover bound (see
+    /// `OWNER_PROBE_TIMEOUT` and `incumbent::COMMIT_TAKEOVER` in the shell).
+    /// Yields `Owner(peer)` for the process that answered (N or O, told apart
+    /// by the pid in its `Hello`), `OwnerForeign` for any other pid, or
+    /// `OwnerTimeout`.
+    ProbeOwner,
     Crash(
         #[cfg_attr(
             feature = "trace",
@@ -137,6 +144,12 @@ pub enum Event {
     /// `CheckPeer`: the peer's connection is open / closed.
     PeerAlive,
     PeerGone,
+    /// `ProbeOwner`: this peer answered as the incumbent.
+    Owner(Peer),
+    /// `ProbeOwner`: a process that is neither O nor N answered.
+    OwnerForeign,
+    /// `ProbeOwner`: nobody answered within the bound.
+    OwnerTimeout,
     ReadFailed(String),
     /// A read gave up: the wall-clock budget elapsed, or the peer was silent
     /// past the liveness bound (`wall_clock == false`).
@@ -160,6 +173,9 @@ pub enum Wait {
     CheckReady,
     /// The `Ready` wait timed out; O is checked before N is aborted.
     CheckOAfterTimeout,
+    /// `Commit` is sent and N is disarmed: waiting for the process that owns
+    /// the control socket to identify itself.
+    AwaitOwner,
     /// The abort tail on a link without acks: `ResumeAfterAbort` to O,
     /// journal, clear.
     AbortTail,
@@ -260,6 +276,12 @@ fn abort_tail(s: &mut State, a: &mut Vec<Action>, reason: String) {
     }
 }
 
+/// Commit O to N. Neither `Commit` nor N being alive is the report: O does not
+/// exit on `Commit` until it sees N own the control socket (and takes the
+/// flock back if N died first), so what S reports is what it then observes:
+/// the process that owns the control socket, by the pid in its `Hello`.
+/// Nothing is read after that observation, so a process that dies after it
+/// died after the report.
 fn commit(s: &mut State, a: &mut Vec<Action>) {
     // Disarm before the Commit write: a dead O must not get N killed.
     a.push(Action::DisarmChild);
@@ -272,8 +294,8 @@ fn commit(s: &mut State, a: &mut Vec<Action>) {
     a.push(Action::JournalBestEffort(Phase::Committed));
     a.push(Action::JournalClear);
     a.push(Action::Crash(points::S_AFTER_JOURNAL_CLEAR));
-    a.push(Action::Return(Done::Committed));
-    s.wait = Wait::Finished;
+    a.push(Action::ProbeOwner);
+    s.wait = Wait::AwaitOwner;
 }
 
 fn is_progress(m: &Message) -> bool {
@@ -436,6 +458,33 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             s.wait = Wait::Finished;
         }
 
+        // N owns the control socket: the handoff is committed. O saw the same
+        // and exits (or sees N die first and takes the flock back).
+        (Wait::AwaitOwner, Event::Owner(Peer::N)) => {
+            a.push(Action::Return(Done::Committed));
+            s.wait = Wait::Finished;
+        }
+        // N died after `Ready` and O took its flock back: O is the incumbent.
+        (Wait::AwaitOwner, Event::Owner(Peer::O)) => {
+            a.push(Action::Return(Done::Aborted(
+                "successor exited after Ready".to_string(),
+            )));
+            s.wait = Wait::Finished;
+        }
+        (Wait::AwaitOwner, Event::OwnerForeign) => {
+            a.push(Action::Return(Done::Err(Failure::Unexpected(
+                "incumbent that is neither O nor N",
+            ))));
+            s.wait = Wait::Finished;
+        }
+        // Unknown outcome: nobody answered. O's own takeover wait settles it.
+        (Wait::AwaitOwner, Event::OwnerTimeout) => {
+            a.push(Action::Return(Done::Err(Failure::Timeout(
+                "successor to take over the control socket",
+            ))));
+            s.wait = Wait::Finished;
+        }
+
         (Wait::AbortTail, Event::SendFailed(_) | Event::JournalFailed) => {
             a.push(Action::Return(Done::Err(Failure::Io)));
             s.wait = Wait::Finished;
@@ -528,6 +577,9 @@ pub mod resume {
         ProbeTimedOut,
         /// The successor is gone (or was never ours to signal).
         Reaped,
+        /// The successor is running and its identity could not be established:
+        /// nothing was signalled.
+        ReapFailed,
         DeleteOk,
         DeleteFailed,
     }
@@ -543,7 +595,9 @@ pub mod resume {
         /// `Probed` or `ProbeTimedOut`.
         ProbeIncumbent,
         /// Kill and wait out the journaled successor, unless the journaled pid
-        /// is not the process that was spawned (a reused pid). Yields `Reaped`.
+        /// is not the process that was spawned (a reused pid). Yields `Reaped`,
+        /// or `ReapFailed` when the pid is alive and its identity cannot be
+        /// verified (the journal is then kept).
         ReapSuccessor,
         /// The incumbent did not settle: return the timeout, journal kept.
         ReturnTimedOut,
@@ -575,6 +629,7 @@ pub mod resume {
                 (Wait::Finished, vec![Action::ReturnTimedOut])
             }
             (Wait::Reap, Event::Reaped) => (Wait::Delete, vec![Action::DeleteJournal]),
+            (Wait::Reap, Event::ReapFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (Wait::Delete, Event::DeleteOk) => (Wait::Finished, vec![Action::ReturnJournal]),
             (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),

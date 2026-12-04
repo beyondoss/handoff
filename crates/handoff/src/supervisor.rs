@@ -42,6 +42,20 @@ const PROBE_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// crashed handoff: O waits out a successor's init before it resumes, and a
 /// successor that outlives S takes over once it is ready.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long after `Commit` S waits for the process that owns the control socket
+/// to identify itself before it gives up on reporting (the outcome is then
+/// unknown: O's own takeover wait decides it). Shorter than O's
+/// [`crate::incumbent::COMMIT_TAKEOVER`], so S has stopped reporting that N owns
+/// the socket before O may kill N.
+const OWNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// One attempt of that wait. A connection made before N has bound lands on O's
+/// old socket, which O is not accepting on; a short attempt retries onto N's.
+const OWNER_PROBE_ATTEMPT: Duration = Duration::from_millis(250);
+// S stops before O may act on the same evidence.
+const _: () = assert!(
+    OWNER_PROBE_TIMEOUT.as_millis() + 2 * OWNER_PROBE_ATTEMPT.as_millis()
+        < crate::incumbent::COMMIT_TAKEOVER.as_millis()
+);
 /// How long a handoff keeps retrying a refused connection to the incumbent.
 const CONNECT_RETRY: Duration = Duration::from_secs(2);
 const CONNECT_POLL: Duration = Duration::from_millis(20);
@@ -275,6 +289,7 @@ impl Supervisor {
             started_unix_ms: now_unix_ms(),
             total_deadline_at,
             o: None,
+            o_pid: 0,
             n: None,
             guard: None,
             child: None,
@@ -343,10 +358,13 @@ impl Supervisor {
                     }
                 }
                 sk::resume::Action::ReapSuccessor => {
-                    if let Some(j) = journal.as_ref() {
-                        self.reap_successor(j);
+                    match journal.as_ref().map_or(Ok(()), |j| self.reap_successor(j)) {
+                        Ok(()) => sk::resume::Event::Reaped,
+                        Err(e) => {
+                            last_err = Some(e);
+                            sk::resume::Event::ReapFailed
+                        }
                     }
-                    sk::resume::Event::Reaped
                 }
                 sk::resume::Action::DeleteJournal => {
                     let path = self
@@ -419,23 +437,8 @@ impl Supervisor {
     fn settle_incumbent(&self) -> Option<u32> {
         let deadline = Instant::now() + SETTLE_TIMEOUT;
         loop {
-            match UnixStream::connect(&self.socket_path) {
-                Ok(mut stream) => {
-                    let _ = stream.set_read_timeout(Some(PROBE_HELLO_TIMEOUT));
-                    match read_message(&mut stream) {
-                        Ok((
-                            _,
-                            Message::Hello {
-                                role: Side::Incumbent,
-                                pid,
-                                ..
-                            },
-                        )) => return Some(pid),
-                        Ok(_) => {}
-                        Err(e) => tracing::debug!(error = %e, "no Hello from the incumbent yet"),
-                    }
-                }
-                Err(e) => tracing::debug!(error = %e, "incumbent not reachable yet"),
+            if let Some(pid) = self.incumbent_hello(PROBE_HELLO_TIMEOUT) {
+                return Some(pid);
             }
             if Instant::now() >= deadline {
                 tracing::warn!("no incumbent answered while settling the prior handoff");
@@ -445,21 +448,86 @@ impl Supervisor {
         }
     }
 
+    /// One attempt to read the incumbent's `Hello` off the control socket:
+    /// connect, read for at most `attempt`, drop the connection. The pid it
+    /// announces, or `None` (nobody listening, or nobody accepting yet).
+    fn incumbent_hello(&self, attempt: Duration) -> Option<u32> {
+        match UnixStream::connect(&self.socket_path) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(attempt.max(Duration::from_millis(1))));
+                match read_message(&mut stream) {
+                    Ok((
+                        _,
+                        Message::Hello {
+                            role: Side::Incumbent,
+                            pid,
+                            ..
+                        },
+                    )) => return Some(pid),
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!(error = %e, "no Hello from the incumbent yet"),
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "incumbent not reachable yet"),
+        }
+        None
+    }
+
+    /// After a `Commit`: wait until a process answers as the incumbent and say
+    /// which one it is, by the pid in its `Hello`. `o_pid` and `n_pid` are the
+    /// pids O and N announced.
+    fn probe_owner(&self, o_pid: u32, n_pid: u32) -> sk::Event {
+        let deadline = Instant::now() + OWNER_PROBE_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(pid) = self.incumbent_hello(OWNER_PROBE_ATTEMPT.min(left)) {
+                return if pid == n_pid {
+                    sk::Event::Owner(sk::Peer::N)
+                } else if pid == o_pid {
+                    sk::Event::Owner(sk::Peer::O)
+                } else {
+                    sk::Event::OwnerForeign
+                };
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("no incumbent answered after the commit");
+                return sk::Event::OwnerTimeout;
+            }
+            std::thread::sleep(CONNECT_POLL);
+        }
+    }
+
     /// Kill the successor a crashed supervisor left behind, so it cannot take
     /// the flock the next handoff's incumbent releases, and wait until it is
     /// gone. Called only once an incumbent other than the successor answered,
     /// so the successor holds nothing and cannot become the incumbent.
     ///
     /// The journaled `(pid, start id)` must still name a live process, so a pid
-    /// that has since been reused is never signalled; with no start id (a
-    /// platform that cannot read one, or a 0.1.x journal) nothing is killed.
-    fn reap_successor(&self, j: &StateJournal) {
-        let (Some(pid), Some(start)) = (j.successor_pid, j.successor_start) else {
-            tracing::warn!("journal has no successor identity; leaving the successor alone");
-            return;
+    /// that has since been reused is never signalled. Where the identity cannot
+    /// be established (a platform that cannot read a start id, or a 0.1.x
+    /// journal) and the pid is alive, nothing is killed and this fails with
+    /// [`Error::OrphanedSuccessor`]: the journal is kept and the orphan named,
+    /// instead of silently leaving it to take the next handoff's flock.
+    fn reap_successor(&self, j: &StateJournal) -> Result<()> {
+        let Some(pid) = j.successor_pid else {
+            return Ok(());
         };
-        if pid == std::process::id() || process::start_id(pid) != Some(start) {
-            return; // gone, or the pid belongs to someone else now
+        if pid == std::process::id() {
+            return Ok(());
+        }
+        let Some(start) = j.successor_start.filter(|_| process::START_ID_SUPPORTED) else {
+            return if pid_alive(pid) {
+                tracing::error!(
+                    pid,
+                    "successor of a crashed handoff is alive and cannot be identified"
+                );
+                Err(Error::OrphanedSuccessor { pid })
+            } else {
+                Ok(())
+            };
+        };
+        if process::start_id(pid) != Some(start) {
+            return Ok(()); // gone, or the pid belongs to someone else now
         }
         tracing::warn!(pid, "killing the successor of a crashed handoff");
         let _ = nix::sys::signal::kill(
@@ -470,6 +538,7 @@ impl Supervisor {
         while process::start_id(pid) == Some(start) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
     }
 
     /// Run the Hello/HelloAck exchange where we are the supervisor: receive
@@ -482,7 +551,7 @@ impl Supervisor {
         handoff_id: HandoffId,
         expected_role: Side,
         expected_pid: Option<u32>,
-    ) -> Result<ProtoVersion> {
+    ) -> Result<(ProtoVersion, u32)> {
         // Bound the initial Hello so a peer that accepted the connection but
         // hangs before writing can't block `perform_handoff` indefinitely.
         // Cleared after the read regardless of outcome.
@@ -527,7 +596,7 @@ impl Supervisor {
                 handoff_id,
             },
         )?;
-        Ok(chosen)
+        Ok((chosen, their_pid))
     }
 
     fn spawn_successor(&self, spec: &SpawnSpec, n_sock_fd: RawFd) -> Result<Child> {
@@ -604,6 +673,8 @@ struct Run<'a> {
     started_unix_ms: u64,
     total_deadline_at: Instant,
     o: Option<Link>,
+    /// The pid O announced in its `Hello`.
+    o_pid: u32,
     n: Option<Link>,
     /// N, until the kernel kills or disarms it. Its `Drop` only matters on a
     /// panic: every normal path ends in `KillChild` or `DisarmChild`.
@@ -645,13 +716,14 @@ impl Run<'_> {
         // and disarmed below, so a reply split by a timeout boundary resumes
         // instead of desynchronizing the stream.
         let mut acc = FrameAccumulator::new();
-        let chosen = self.sup.exchange_hello_as_supervisor(
+        let (chosen, o_pid) = self.sup.exchange_hello_as_supervisor(
             &mut stream,
             &mut acc,
             self.handoff_id,
             Side::Incumbent,
             None,
         )?;
+        self.o_pid = o_pid;
         Ok(Link {
             stream,
             acc,
@@ -691,13 +763,16 @@ impl Run<'_> {
         let id = self.handoff_id;
         let link = self.n.as_mut().expect("BUG: HelloN before SpawnN");
         sock::configure_control_stream(&link.stream, sock::CONTROL_WRITE_TIMEOUT)?;
-        link.chosen = self.sup.exchange_hello_as_supervisor(
-            &mut link.stream,
-            &mut link.acc,
-            id,
-            Side::Successor,
-            Some(pid),
-        )?;
+        link.chosen = self
+            .sup
+            .exchange_hello_as_supervisor(
+                &mut link.stream,
+                &mut link.acc,
+                id,
+                Side::Successor,
+                Some(pid),
+            )?
+            .0;
         Ok(link.chosen)
     }
 
@@ -931,6 +1006,9 @@ impl Run<'_> {
                         sk::Event::PeerAlive
                     })
                 }
+                sk::Action::ProbeOwner => {
+                    Some(self.sup.probe_owner(self.o_pid, self.successor_pid))
+                }
                 sk::Action::ReleaseChild => {
                     // N is left to become the incumbent on its own. Reap it
                     // whenever it exits so it never lingers as a zombie of
@@ -1023,6 +1101,13 @@ impl Run<'_> {
             }
         }
     }
+}
+
+/// Does a process with this pid exist (it may be someone else's now)?
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the pid can be signalled.
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn make_socketpair() -> Result<(UnixStream, UnixStream)> {

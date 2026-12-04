@@ -92,7 +92,12 @@ pub enum Wait {
         was_sealed: bool,
     },
     CleanupResume(Outcome),
+    /// `Commit` was received: waiting for the successor to own the control
+    /// socket (or, if it died first, for the flock to come back).
+    CommitAcquire,
     RecoverAcquire,
+    /// The successor did not take over in time and is being killed.
+    RecoverKill,
     RecoverRebind,
     RecoverResume,
     /// `serve` has returned.
@@ -106,6 +111,9 @@ pub struct State {
     pub lock: bool,
     pub session: Session,
     pub wait: Wait,
+    /// The successor that did not take over in time has been killed in this
+    /// recovery; a second timeout is terminal.
+    pub killed: bool,
 }
 
 impl State {
@@ -115,6 +123,7 @@ impl State {
             lock: true,
             session: Session::default(),
             wait: Wait::Idle,
+            killed: false,
         }
     }
 }
@@ -153,6 +162,15 @@ pub enum Event {
     /// The recovery wait ended because the control socket path is no longer
     /// this process's: a successor holds the flock and has bound it.
     TakenOver,
+    /// The wait for a successor that holds the flock outlasted its bound with
+    /// the control socket still not the successor's.
+    TakeoverTimedOut,
+    /// `KillSuccessor`: the successor is gone (killed, or it had already
+    /// exited).
+    SuccessorKilled,
+    /// `KillSuccessor`: the successor could not be killed (its identity could
+    /// not be established, or the kill failed).
+    KillFailed,
     /// The control socket was republished.
     RebindOk,
     /// Republishing it failed; carries the error's display text.
@@ -174,6 +192,10 @@ pub enum ExitKind {
     /// `serve` returns `Ok(())`: a successor holds the flock and owns the
     /// control socket, so this process has nothing left to do.
     TakenOver,
+    /// `serve` returns an error: a successor holds the flock, never took over,
+    /// and could not be killed. Nothing serves and O cannot fix that, so it
+    /// ends rather than wait for ever.
+    SuccessorStuck,
 }
 
 #[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
@@ -204,6 +226,14 @@ pub enum Action {
     /// is no such owner (the successor that bound the path died); or with
     /// `AcquireErr` if the acquire itself fails.
     AcquireLock { retry: bool },
+    /// The wait after a `Commit`: like `AcquireLock { retry: true }`, but for a
+    /// successor that has already sent `Ready` (its init is done), so its
+    /// bound is short. Same results.
+    AwaitTakeover,
+    /// Kill the successor named in `PrepareHandoff`, unless it has taken over
+    /// in the meantime. Result-yielding: `TakenOver` (it has: leave it),
+    /// `SuccessorKilled` or `KillFailed`.
+    KillSuccessor,
     /// Bind a fresh control socket at the configured path, replacing whatever
     /// is there, and serve on it from now on. Result-yielding: `RebindOk` or
     /// `RebindErr`. O does this after a post-seal resume: a successor that
@@ -257,9 +287,12 @@ fn end(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
 fn close(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
     a.push(Action::CloseStream);
     match o {
+        // A `Commit` is a promise that N will own the control socket, not
+        // proof: N may die before it binds. O leaves only when it sees N own
+        // it, and takes the flock back if N died first.
         Outcome::Committed => {
-            a.push(Action::Exit(ExitKind::Committed));
-            s.wait = Wait::Exited;
+            a.push(Action::AwaitTakeover);
+            s.wait = Wait::CommitAcquire;
         }
         Outcome::Closed => {
             a.push(Action::NextSession);
@@ -505,12 +538,48 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             a.push(Action::Exit(ExitKind::TakenOver));
             s.wait = Wait::Exited;
         }
+        (Wait::RecoverAcquire | Wait::CommitAcquire, Event::TakeoverTimedOut) => {
+            if s.killed {
+                a.push(Action::Exit(ExitKind::SuccessorStuck));
+                s.wait = Wait::Exited;
+            } else {
+                s.killed = true;
+                a.push(Action::KillSuccessor);
+                s.wait = Wait::RecoverKill;
+            }
+        }
+        (Wait::RecoverKill, Event::SuccessorKilled) => {
+            a.push(Action::AcquireLock { retry: true });
+            s.wait = Wait::RecoverAcquire;
+        }
+        (Wait::RecoverKill, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::TakenOver));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverKill, Event::KillFailed) => {
+            a.push(Action::Exit(ExitKind::SuccessorStuck));
+            s.wait = Wait::Exited;
+        }
+        (Wait::CommitAcquire, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::Committed));
+            s.wait = Wait::Exited;
+        }
+        (Wait::CommitAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::Rebind);
+            s.wait = Wait::RecoverRebind;
+        }
+        (Wait::CommitAcquire, Event::AcquireErr) => {
+            a.push(Action::Exit(ExitKind::LockLost));
+            s.wait = Wait::Exited;
+        }
         (Wait::RecoverRebind, Event::RebindOk) => {
             a.push(Action::CallResume);
             s.wait = Wait::RecoverResume;
         }
         (Wait::RecoverRebind, Event::RebindErr(e)) => resume_failed(&mut s, &mut a, e, None),
         (Wait::RecoverResume, Event::ResumeOk) => {
+            s.killed = false;
             a.push(Action::NextSession);
             s.wait = Wait::Idle;
         }

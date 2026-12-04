@@ -24,7 +24,8 @@ mutant("M5", ["P5"], "supervisor.rs", """    a.push(Action::DisarmChild);
 
 mutant("M6", ["P6"], "incumbent.rs", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
             end(s, a, Outcome::Committed);""", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
-            abort(s, a, handoff_id);""")
+            a.push(Action::CallResume);
+            s.wait = Wait::AbortResume { was_sealed: true };""")
 
 mutant("M7", ["P7"], "incumbent.rs", """            if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""", """            if s.session.active.is_none() {
@@ -41,7 +42,15 @@ mutant("M9", ["P9", "P9b"], "incumbent.rs", """        (Wait::SealFailedResume, 
 
 mutant("M9b", ["P9"], "incumbent.rs", """        (Wait::SealFailedResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),""", """        (Wait::SealFailedResume, Event::ResumeErr(_)) => fail(&mut s, &mut a, Reason::Hook),""")
 
-mutant("M10c", ["P10"], "supervisor.rs", """        (Wait::CheckReady, Event::ChildDead) => abort_after_dead_child(&mut s, &mut a),""", """        (Wait::CheckReady, Event::ChildDead) => commit(&mut s, &mut a),""")
+mutant("M10c", ["P10"], "supervisor.rs", """        (Wait::AwaitOwner, Event::Owner(Peer::O)) => {
+            a.push(Action::Return(Done::Aborted(
+                "successor exited after Ready".to_string(),
+            )));""", """        (Wait::AwaitOwner, Event::Owner(Peer::O)) => {
+            a.push(Action::Return(Done::Committed));""")
+
+mutant("M10d", ["P10", "L1"], "supervisor.rs", """    a.push(Action::ProbeOwner);
+    s.wait = Wait::AwaitOwner;""", """    a.push(Action::Return(Done::Committed));
+    s.wait = Wait::Finished;""")
 
 mutant("M10", ["P10"], "supervisor.rs", """abort_and_clear(&mut s, &mut a, &reason, Done::Aborted(reason.clone()));""", """abort_and_clear(&mut s, &mut a, &reason, Done::Committed);""")
 
@@ -52,6 +61,18 @@ mutant("M11", ["L1"], "incumbent.rs", """            if s.session.sealed {
                     &mut s,""")
 
 mutant("M11b", ["L1"], "successor.rs", """        (Wait::Begun { .. } | Wait::Announced, Event::SendFailed) => {""", """        (Wait::Begun { .. } | Wait::Announced, Event::SendFailed) if false => {""")
+
+mutant("M11d", ["L1", "P10"], "incumbent.rs", """            a.push(Action::AwaitTakeover);
+            s.wait = Wait::CommitAcquire;""", """            a.push(Action::Exit(ExitKind::Committed));
+            s.wait = Wait::Exited;""")
+
+mutant("M11e", ["L4"], "incumbent.rs", """            if s.killed {
+                a.push(Action::Exit(ExitKind::SuccessorStuck));
+                s.wait = Wait::Exited;
+            } else {""", """            if true {
+                a.push(Action::Exit(ExitKind::SuccessorStuck));
+                s.wait = Wait::Exited;
+            } else {""")
 
 mutant("M11c", ["L1"], "supervisor.rs", """            a.push(Action::ReleaseChild);""", """            a.push(Action::KillChild);""")
 
@@ -74,3 +95,5 @@ mutant("M14b", ["L3"], "supervisor.rs", """            (Wait::Probe(Some(n)), Ev
 
 mutant("M14", ["L3", "P9", "P9b"], "incumbent.rs", """            s.session = Session::default();
 """, """""")
+
+mutant("M14c", ["P11"], "supervisor.rs", """            (Wait::Reap, Event::ReapFailed) => (Wait::Finished, vec![Action::ReturnErr]),""", """            (Wait::Reap, Event::ReapFailed) => (Wait::Delete, vec![Action::DeleteJournal]),""")

@@ -62,7 +62,7 @@ impl Norm {
         mask(&s)
     }
 
-    fn of<T: std::fmt::Debug>(&self, x: &T) -> String {
+    fn of<T: std::fmt::Debug + ?Sized>(&self, x: &T) -> String {
         self.text(format!("{x:?}"))
     }
 }
@@ -164,6 +164,8 @@ enum Chk {
     RecvN(usize, Message),
     /// After the acts, the model's kernel is where the process recorded it.
     StepS(sk::State, Vec<sk::Action>),
+    /// The shell ran this S action; the model had already run it.
+    Swallowed(String, String),
     StepR(sk::resume::Wait, Vec<sk::resume::Action>),
     StepI(usize, ik::State, Vec<ik::Action>),
     StepN(usize, nk::State, Vec<nk::Action>),
@@ -179,6 +181,8 @@ struct Plan {
     acts: Vec<Mk>,
     pre: Vec<Chk>,
     post: Vec<Chk>,
+    /// Takes the next swallowed S action.
+    swallows: bool,
 }
 
 struct Ctx {
@@ -202,6 +206,10 @@ struct Search {
     cur: [usize; NSTREAMS],
     hbcur: [usize; 3],
     last_end: [u64; NSTREAMS],
+    /// S actions the model ran together with the event that decided them
+    /// (`s_fuse`: local actions and the `Return`): the shell's executions of
+    /// them, still to come, are checked against these and change nothing.
+    swallow: Vec<String>,
 }
 
 fn span(item: &Item) -> (u64, u64) {
@@ -397,6 +405,7 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
         cur: [0; NSTREAMS],
         hbcur: [0; 3],
         last_end: [0; NSTREAMS],
+        swallow: vec![],
     };
     for k in 0..3 {
         st.last_end[slot(k)] = ctx.spawn_t[k];
@@ -483,8 +492,12 @@ impl Ctx {
                 continue;
             }
             match self.apply(&w, &plan) {
-                Ok(w2) => {
+                Ok((w2, early)) => {
                     let mut st2 = st.clone();
+                    if plan.swallows {
+                        st2.swallow.remove(0);
+                    }
+                    st2.swallow.extend(early);
                     for &(c, n) in &plan.consume {
                         // A stream's end is its own last item's, not the union
                         // a joint plan spans.
@@ -520,7 +533,7 @@ impl Ctx {
         for who in self.deaths(&w, &st) {
             let act = Act::Crash(who);
             let lo = match who {
-                Who::S => st.last_end[S],
+                Who::S | Who::SPanic => st.last_end[S],
                 Who::P(p) => st.last_end[slot(p)],
             };
             // Only after everything that surely finished before it.
@@ -598,6 +611,7 @@ impl Ctx {
             acts: vec![Mk::Fixed(Act::Ext(e))],
             pre: vec![],
             post: vec![],
+            swallows: false,
         })
     }
 
@@ -652,6 +666,9 @@ impl Ctx {
                 n.of(a),
                 w.ps[*p].nq.first().map(|x| n.of(x)),
             ),
+            Chk::Swallowed(real, expected) if real != expected => Err(format!(
+                "S: the shell ran {real} where the model, which ran it with the event that decided it, expects {expected}"
+            )),
             Chk::RecvS(peer, m) => {
                 let c = match peer {
                     sk::Peer::O => &w.ochan,
@@ -695,11 +712,20 @@ impl Ctx {
             }
         };
         match c {
-            Chk::StepS(after, actions) => eq(
-                "S kernel",
-                n.of(&(Some(after), actions)),
-                n.of(&(w.s.k.as_ref(), &w.s.q)),
-            ),
+            Chk::StepS(after, actions) => match self.fused(w, actions) {
+                // The model ran a prefix with the event; what it has left is
+                // the rest, and its kernel is gone if it returned.
+                Some(k) if k > 0 => eq(
+                    "S kernel after the actions it ran with the event",
+                    n.of(&actions[k..]),
+                    n.of(&w.s.q),
+                ),
+                _ => eq(
+                    "S kernel",
+                    n.of(&(Some(after), actions)),
+                    n.of(&(w.s.k.as_ref(), &w.s.q)),
+                ),
+            },
             Chk::StepR(after, actions) => eq(
                 "S resume",
                 n.of(&Some((after, actions))),
@@ -719,7 +745,16 @@ impl Ctx {
         }
     }
 
-    fn apply(&self, w: &W, plan: &Plan) -> Result<W, String> {
+    /// How many of `actions` the model already ran (`s_fuse`), when what it has
+    /// left is the rest.
+    fn fused(&self, w: &W, actions: &[sk::Action]) -> Option<usize> {
+        let k = actions.len().checked_sub(w.s.q.len())?;
+        let n = &self.norm;
+        (n.of(&actions[k..]) == n.of(&w.s.q)).then_some(k)
+    }
+
+    /// Apply a plan; also the S actions the model ran early.
+    fn apply(&self, w: &W, plan: &Plan) -> Result<(W, Vec<String>), String> {
         for c in &plan.pre {
             self.head_check(w, c)?;
         }
@@ -736,10 +771,16 @@ impl Ctx {
                 .next_state(&w, act)
                 .ok_or_else(|| "no next state".to_string())?;
         }
+        let mut early = vec![];
         for c in &plan.post {
             self.post_check(&w, c)?;
+            if let Chk::StepS(_, actions) = c
+                && let Some(k) = self.fused(&w, actions)
+            {
+                early.extend(actions[..k].iter().map(|a| self.norm.of(a)));
+            }
         }
-        Ok(w)
+        Ok((w, early))
     }
 }
 
@@ -761,6 +802,7 @@ fn plan(what: String, lo: u64, hi: u64, stream: usize) -> Plan {
         acts: vec![],
         pre: vec![],
         post: vec![],
+        swallows: false,
     }
 }
 
@@ -779,6 +821,22 @@ impl Ctx {
     fn s_plans(&self, w: &W, st: &Search, item: &Item, stuck: &mut Vec<String>) -> Vec<Plan> {
         let silent = st.cur[S] < self.s_silent;
         let (lo, hi) = span(item);
+        if let Some(expected) = st.swallow.first() {
+            // The model already ran this one.
+            let Item::SExec(e) = item else {
+                stuck.push(format!("S: {item:?} where {expected} is still to be run"));
+                return vec![];
+            };
+            let mut p = plan(
+                format!("S: {:?} (already run in the model)", e.act),
+                lo,
+                hi,
+                S,
+            );
+            p.pre = vec![Chk::Swallowed(self.norm.of(&e.act), expected.clone())];
+            p.swallows = true;
+            return vec![p];
+        }
         match item {
             Item::SStart { state, actions, .. } => {
                 let mut p = plan("S starts a handoff".into(), lo, hi, S);
@@ -949,6 +1007,12 @@ impl Ctx {
             (sk::Action::Read { .. } | sk::Action::ReadMore, Some(E::Timeout { wall_clock })) => {
                 vec![one(base, Mk::Fixed(Act::STimeout { wall: wall_clock }))]
             }
+            (sk::Action::ProbeOwner, Some(E::Owner(_) | E::OwnerForeign)) => {
+                vec![one(base, Mk::Fixed(Act::SProbe))]
+            }
+            (sk::Action::ProbeOwner, Some(E::OwnerTimeout)) => {
+                vec![one(base, Mk::Fixed(Act::SOwnerTimeout))]
+            }
             (sk::Action::CheckChild, Some(E::ChildAlive | E::ChildDead)) => {
                 vec![one(base, Mk::Fixed(Act::SCheckChild))]
             }
@@ -1046,14 +1110,26 @@ impl Ctx {
                         | ik::Action::CallResume,
                         Some(E::DrainErr | E::SealErr(_) | E::ResumeErr(_)),
                     ) => one(base, Act::OHook { p, ok: false }),
-                    (ik::Action::AcquireLock { .. }, Some(E::AcquireOk)) => {
-                        one(base, Act::OAcqOk(p))
-                    }
-                    (ik::Action::AcquireLock { .. }, Some(E::AcquireErr)) => {
-                        one(base, Act::OAcqErr(p))
-                    }
-                    (ik::Action::AcquireLock { .. }, Some(E::TakenOver)) => {
-                        one(base, Act::OTakenOver(p))
+                    (
+                        ik::Action::AcquireLock { .. } | ik::Action::AwaitTakeover,
+                        Some(E::AcquireOk),
+                    ) => one(base, Act::OAcqOk(p)),
+                    (
+                        ik::Action::AcquireLock { .. } | ik::Action::AwaitTakeover,
+                        Some(E::AcquireErr),
+                    ) => one(base, Act::OAcqErr(p)),
+                    (
+                        ik::Action::AcquireLock { .. } | ik::Action::AwaitTakeover,
+                        Some(E::TakenOver),
+                    ) => one(base, Act::OTakenOver(p)),
+                    (
+                        ik::Action::AcquireLock { .. } | ik::Action::AwaitTakeover,
+                        Some(E::TakeoverTimedOut),
+                    ) => one(base, Act::OTimeout(p)),
+                    // The model's `OKill` yields `TakenOver` itself when the
+                    // successor bound in the meantime.
+                    (ik::Action::KillSuccessor, Some(E::SuccessorKilled | E::TakenOver)) => {
+                        one(base, Act::OKill(p))
                     }
                     (ik::Action::Rebind, Some(E::RebindOk)) => one(base, Act::ORebind(p)),
                     (_, None) => {

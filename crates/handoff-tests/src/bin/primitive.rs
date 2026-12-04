@@ -11,6 +11,7 @@
 //! | `HANDOFF_CRASH_AT`       | If set + matches `crash_here!` point → exit 99 |
 //! | `HANDOFF_SEAL_FAILS_ONCE`| `"1"` → `Drainable::seal` returns Err once |
 //! | `HANDOFF_RESUME_FAILS`   | `"1"` → `Drainable::resume_after_abort` returns Err |
+//! | `HANDOFF_HANG_AFTER_FLOCK`| `"1"` → a successor holds the flock and hangs for ever (hung init) |
 //! | `HANDOFF_ACQUIRE_WAIT`   | `"1"` → a successor reaches the flock 300ms late and then retries (up to 30s) instead of failing at once |
 //!
 //! Markers emitted (under `HANDOFF_MARKER_DIR`):
@@ -103,6 +104,13 @@ fn run_successor(
         DataDirLock::acquire(data_dir).context("successor acquire flock")?
     };
 
+    if std::env::var("HANDOFF_HANG_AFTER_FLOCK").as_deref() == Ok("1") {
+        // A hung init: holds the flock, never announces, never binds.
+        write_marker("successor-hung");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
     crash_here!(primitive_points::N_BEFORE_ANNOUNCE_READY);
     // Optional artificial delay before `Ready` is written. Used by the
     // wire-race test for the Ready phase: with N stalled this long, the

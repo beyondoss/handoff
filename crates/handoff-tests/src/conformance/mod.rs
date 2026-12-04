@@ -183,7 +183,10 @@ fn io(a: &Act) -> Io {
             ik::Action::CallDrain { .. } => Yields(&["DrainOk", "DrainErr"]),
             ik::Action::CallSeal => Yields(&["SealOk", "SealErr"]),
             ik::Action::CallResume => Yields(&["ResumeOk", "ResumeErr"]),
-            ik::Action::AcquireLock { .. } => Yields(&["AcquireOk", "AcquireErr", "TakenOver"]),
+            ik::Action::AcquireLock { .. } | ik::Action::AwaitTakeover => {
+                Yields(&["AcquireOk", "AcquireErr", "TakenOver", "TakeoverTimedOut"])
+            }
+            ik::Action::KillSuccessor => Yields(&["TakenOver", "SuccessorKilled", "KillFailed"]),
             ik::Action::Rebind => Yields(&["RebindOk", "RebindErr"]),
             ik::Action::Send(_) | ik::Action::SendHeartbeat => Fallible("SendFailed"),
             ik::Action::ReleaseLock
@@ -203,6 +206,7 @@ fn io(a: &Act) -> Io {
                 Yields(&["Recv", "ReadFailed", "Timeout"])
             }
             sk::Action::CheckChild => Yields(&["ChildAlive", "ChildDead"]),
+            sk::Action::ProbeOwner => Yields(&["Owner", "OwnerForeign", "OwnerTimeout"]),
             sk::Action::CheckPeer(_) => Yields(&["PeerAlive", "PeerGone"]),
             sk::Action::JournalBestEffort(_)
             | sk::Action::JournalClear
@@ -226,7 +230,7 @@ fn io(a: &Act) -> Io {
         Act::R(a) => match a {
             sk::resume::Action::ReadJournal => Yields(&["Journal", "JournalReadFailed"]),
             sk::resume::Action::ProbeIncumbent => Yields(&["Probed", "ProbeTimedOut"]),
-            sk::resume::Action::ReapSuccessor => Yields(&["Reaped"]),
+            sk::resume::Action::ReapSuccessor => Yields(&["Reaped", "ReapFailed"]),
             sk::resume::Action::DeleteJournal => Yields(&["DeleteOk", "DeleteFailed"]),
             sk::resume::Action::ReturnTimedOut
             | sk::resume::Action::ReturnJournal

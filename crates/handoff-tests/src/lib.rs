@@ -203,6 +203,7 @@ impl Fixture {
             ready_delay_ms: None,
             stall: None,
             acquire_wait: false,
+            hang: false,
         }
     }
 
@@ -462,6 +463,7 @@ pub struct SupervisorBuilder<'a> {
     ready_delay_ms: Option<u64>,
     stall: Option<(&'static str, Duration)>,
     acquire_wait: bool,
+    hang: bool,
 }
 
 impl SupervisorBuilder<'_> {
@@ -483,6 +485,13 @@ impl SupervisorBuilder<'_> {
     /// of failing at once when it is held.
     pub fn successor_waits_for_flock(mut self) -> Self {
         self.acquire_wait = true;
+        self
+    }
+
+    /// The spawned successor takes the flock and then hangs for ever: alive,
+    /// holding the flock, never announcing or binding.
+    pub fn successor_hangs_after_flock(mut self) -> Self {
+        self.hang = true;
         self
     }
 
@@ -563,6 +572,9 @@ impl SupervisorBuilder<'_> {
         }
         if self.acquire_wait {
             cmd.env("HANDOFF_ACQUIRE_WAIT", "1");
+        }
+        if self.hang {
+            cmd.env("HANDOFF_HANG_AFTER_FLOCK", "1");
         }
 
         let mut child = cmd.spawn().expect("spawn test supervisor");
