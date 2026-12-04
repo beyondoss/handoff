@@ -17,9 +17,9 @@
 //! # What is abstracted
 //!
 //! Hello/HelloAck is one joint transition (its result is the kernel's
-//! `Done`/`StepFailed`, `Connected`/`ConnectFailed`). Heartbeat frames are not
-//! modelled (a heartbeat only resets a clock; liveness timeouts are
-//! nondeterministic). The consumer's work between `Begin` and `Ready` is
+//! `Done`/`StepFailed`, `Connected`/`ConnectFailed`). Without `Ext`, heartbeat
+//! frames are not modelled (a heartbeat only resets a clock; liveness timeouts
+//! are nondeterministic). The consumer's work between `Begin` and `Ready` is
 //! `NAcquire` (non-blocking flock acquire; failure exits N) then `NAnnounce`.
 //! A write to a closed peer either vanishes or fails with EPIPE, both
 //! allowed. Writing is `Cons::Serving`. A process whose kernel returns an
@@ -28,9 +28,12 @@
 //! the control socket is a process's own and who listens on it, whether a
 //! child has exited, whether an incumbent answers a probe. The recovery wait
 //! and the settle wait are modelled by what enables their transitions (a
-//! waiting O or S has none until something changes). Not modelled:
-//! `bind_after_ready` and `Rebind` failing, `prepare_session_stream` rejects,
-//! `JournalClear` failing, partial frames, hook panics, pid reuse.
+//! waiting O or S has none until something changes). Heartbeat frames,
+//! `bind_after_ready` failing, `JournalClear` failing, hook panics and a probe
+//! that connects and drops are the [`Ext`] transitions, taken only when
+//! `Proto::ext` selects them (the main bounds leave them out). Not modelled:
+//! `Rebind` failing, `prepare_session_stream` rejects, partial frames, pid
+//! reuse.
 //!
 //! # Transition table
 //!
@@ -64,6 +67,11 @@
 //! | `NBind`               | `Incumbent::bind_after_ready`                                   |
 //! | `Crash`               | `_exit` at any instant (`crash_here!`, `crash.rs`, is a subset) |
 //! | `Inject`              | a frame with a foreign handoff id on a control socket           |
+//! | `Ext(OHeartbeat/NHeartbeat)` | `run_with_heartbeats`' thread; `HeartbeatGuard`'s thread |
+//! | `Ext(ClientGhost)`    | a client other than S connects to the control socket and drops  |
+//! | `Ext(NBindFail)`      | `Incumbent::bind_after_ready` failing after `Ready`             |
+//! | `Ext(SClearFail)`     | `Supervisor::journal_clear` failing (logged, ignored)           |
+//! | `Ext(HookPanic)`      | a `Drainable` hook panicking: the process unwinds away          |
 
 // Processes are identified by their slot in `W::ps` (P0 the original
 // incumbent, P1/P2 the successors); loops over the slots index it on purpose,
@@ -344,6 +352,8 @@ enum Act {
     /// N stops making progress (alive, holding what it holds).
     NHang(usize),
     Inject(Stale),
+    /// An effect the main model leaves out; see [`Ext`].
+    Ext(Ext),
 }
 
 #[derive(Clone)]
@@ -367,6 +377,8 @@ struct Proto {
     only_stale: Option<&'static str>,
     /// The protocol version every link negotiated.
     proto: u16,
+    /// Also take the [`Ext`] transitions whose `EXT_*` bit is set.
+    ext: u8,
     /// S is a thread of the incumbent's process (`handoff-support`'s
     /// `runtime.rs`): a crash takes O and S together, and S can also panic
     /// alone.
@@ -1128,10 +1140,16 @@ impl Model for Proto {
                 }
             }
         }
+        if self.ext != 0 {
+            self.ext_actions(w, out);
+        }
     }
 
     fn next_state(&self, w: &W, act: Act) -> Option<W> {
         let mut w = w.clone();
+        if let Act::Ext(e) = &act {
+            return self.ext_next(&w, e);
+        }
         match act {
             Act::SStart => {
                 w.started += 1;
@@ -1630,6 +1648,7 @@ impl Model for Proto {
                     }
                 }
             }
+            Act::Ext(_) => unreachable!("taken above"),
             Act::Inject(st) => {
                 w.faults += 1;
                 match st {
@@ -2022,6 +2041,144 @@ fn s_send(w: &mut W, peer: sk::Peer, m: Message, fail: bool, can_fail: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// Ext: effects the main model leaves out
+// ---------------------------------------------------------------------------
+
+/// Transitions the shells take that the bound above abstracts away. They are
+/// enabled only with `Proto::ext`, so every main configuration is unchanged.
+/// Each is an environment or shell effect: the decisions stay the kernels'.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum Ext {
+    /// O's heartbeat thread writes a `Heartbeat` while a consumer hook runs
+    /// (`run_with_heartbeats`): a send on the session's link, interleaved
+    /// with whatever else happens until the hook returns.
+    OHeartbeat(usize),
+    /// N's `HeartbeatGuard` writes one between `Begin` and `Ready`.
+    NHeartbeat(usize),
+    /// A client other than S (a probe, the test harness) connects to the
+    /// control socket and drops: O sees a failed Hello exchange.
+    ClientGhost(usize),
+    /// `Incumbent::bind_after_ready` failed after `Ready`: the embedder
+    /// propagates and N exits.
+    NBindFail(usize),
+    /// `JournalClear` failed: logged and ignored, the journal stays.
+    SClearFail,
+    /// A consumer hook panicked: the unwinding process is gone like any
+    /// other (its flock and sockets close).
+    HookPanic(usize),
+}
+
+const EXT_HEARTBEAT: u8 = 1;
+const EXT_PROBE: u8 = 2;
+const EXT_BIND_FAIL: u8 = 4;
+const EXT_CLEAR_FAIL: u8 = 8;
+const EXT_PANIC: u8 = 16;
+const EXT_ALL: u8 = 31;
+
+/// Unread heartbeats a link may hold: the checker's bound, not the code's.
+const MAX_PENDING_HEARTBEATS: usize = 2;
+
+fn pending_heartbeats(c: &Chan) -> usize {
+    c.p2s
+        .iter()
+        .filter(|m| matches!(m, Message::Heartbeat { .. }))
+        .count()
+}
+
+impl Proto {
+    fn ext_actions(&self, w: &W, out: &mut Vec<Act>) {
+        let faults_left = w.faults < self.max_faults;
+        for p in 0..MAX_PROCS {
+            let pr = &w.ps[p];
+            if !pr.alive {
+                continue;
+            }
+            if pr.inc.is_some() {
+                let hook = matches!(
+                    pr.iq.first(),
+                    Some(
+                        ik::Action::CallDrain { .. }
+                            | ik::Action::CallSeal
+                            | ik::Action::CallResume
+                    )
+                );
+                if self.ext & EXT_HEARTBEAT != 0
+                    && hook
+                    && w.o_idx == p
+                    && matches!(&w.ochan, Some(c) if c.p_open && pending_heartbeats(c) < MAX_PENDING_HEARTBEATS)
+                {
+                    out.push(Act::Ext(Ext::OHeartbeat(p)));
+                }
+                if self.ext & EXT_PANIC != 0 && hook && w.crashes < self.max_crashes {
+                    out.push(Act::Ext(Ext::HookPanic(p)));
+                }
+                if self.ext & EXT_PROBE != 0 && p == w.sock_owner && pr.ghosts < 2 {
+                    out.push(Act::Ext(Ext::ClientGhost(p)));
+                }
+            }
+            if let Some(k) = &pr.succ {
+                if self.ext & EXT_HEARTBEAT != 0
+                    && matches!(k.wait, nk::Wait::Begun { .. })
+                    && pr.nq.is_empty()
+                    && w.n_idx == p
+                    && matches!(&w.nchan, Some(c) if c.p_open && pending_heartbeats(c) < MAX_PENDING_HEARTBEATS)
+                {
+                    out.push(Act::Ext(Ext::NHeartbeat(p)));
+                }
+                if self.ext & EXT_BIND_FAIL != 0
+                    && faults_left
+                    && pr.nq.is_empty()
+                    && pr.announced
+                    && !pr.bound
+                {
+                    out.push(Act::Ext(Ext::NBindFail(p)));
+                }
+            }
+        }
+        if self.ext & EXT_CLEAR_FAIL != 0
+            && faults_left
+            && w.s.alive
+            && w.s.q.first() == Some(&sk::Action::JournalClear)
+        {
+            out.push(Act::Ext(Ext::SClearFail));
+        }
+    }
+
+    fn ext_next(&self, w: &W, e: &Ext) -> Option<W> {
+        let mut w = w.clone();
+        match *e {
+            Ext::OHeartbeat(p) => {
+                if w.o_idx == p
+                    && let Some(c) = w.ochan.as_mut()
+                    && c.s_open
+                {
+                    c.p2s.push(Message::Heartbeat { ts_ms: 0 });
+                }
+            }
+            Ext::NHeartbeat(p) => {
+                if w.n_idx == p
+                    && let Some(c) = w.nchan.as_mut()
+                    && c.s_open
+                {
+                    c.p2s.push(Message::Heartbeat { ts_ms: 0 });
+                }
+            }
+            Ext::ClientGhost(p) => w.ps[p].ghosts = (w.ps[p].ghosts + 1).min(2),
+            Ext::NBindFail(p) => {
+                w.faults += 1;
+                kill(&mut w, p);
+            }
+            Ext::SClearFail => {
+                w.faults += 1;
+                w.s.q.remove(0);
+            }
+            Ext::HookPanic(p) => return self.next_state(&w, Act::Crash(Who::P(p))),
+        }
+        Some(w)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
 
@@ -2096,6 +2253,7 @@ fn main_cfg() -> Proto {
         slow_restart: false,
         only_stale: None,
         proto: PV,
+        ext: 0,
         embedded: false,
         hang_n: false,
         no_start_id: false,
@@ -2105,6 +2263,82 @@ fn main_cfg() -> Proto {
 // Known counterexamples, recorded in the `expect_red` lists so that a fix flips
 // a test (see ARCHITECTURE.md, "Correctness Invariants"). A property named
 // there is red on purpose and stays as written. None are recorded today.
+
+/// The effects the main bound abstracts away, as interleavable transitions
+/// (see [`Ext`]), at the main bound (two crashes, two faults), every property
+/// as written. One property goes red, from one effect (the next test pins it
+/// to it): L2, when `JournalClear` fails after an aborted handoff the journal
+/// stays (documented: the next supervisor start settles it), so the abort has
+/// not restored everything. `bind_after_ready` failing is green: O leaves on
+/// `Commit` only once it sees N own the control socket, and takes the flock
+/// back when N died first.
+#[test]
+fn model_one_handoff_ext_effects() {
+    check(
+        "ext",
+        Proto {
+            ext: EXT_ALL,
+            ..main_cfg()
+        },
+        &["L2 abort-restores"],
+        &[],
+    );
+}
+
+/// Heartbeat frames, a probe that connects and drops, and a hook panic, with
+/// neither failure above: every property holds.
+#[test]
+fn model_one_handoff_ext_liveness_effects() {
+    check(
+        "ext-live",
+        Proto {
+            ext: EXT_HEARTBEAT | EXT_PROBE | EXT_PANIC,
+            ..main_cfg()
+        },
+        &[],
+        &[],
+    );
+}
+
+/// The ext effects on the version-1 links of a 0.1.x fleet.
+#[test]
+fn model_one_handoff_ext_effects_version_one_links() {
+    check(
+        "ext-v1",
+        Proto {
+            ext: EXT_ALL,
+            proto: 1,
+            ..main_cfg()
+        },
+        &["L2 abort-restores"],
+        &["reach: aborted, S reports O's failed resume"],
+    );
+}
+
+/// The ext effects with a restart and a second handoff (the retry bound).
+#[test]
+fn model_retry_after_restart_ext_effects() {
+    check(
+        "retry-ext",
+        Proto {
+            max_crashes: 1,
+            max_faults: 1,
+            max_handoffs: 2,
+            restart: true,
+            retry: true,
+            fair_timeouts: true,
+            ext: EXT_ALL,
+            ..main_cfg()
+        },
+        &[],
+        &[
+            "reach: aborted after SealFailed",
+            "reach: aborted after Begin, O resumed",
+            "reach: aborted, O's resume hook failed",
+            "reach: aborted, S reports O's failed resume",
+        ],
+    );
+}
 
 /// The same bound with a version-1 peer on every link (what a 0.1.x fleet
 /// speaks): no acks, no `Commit` to N, N takes over right after `Ready`. The
@@ -2344,6 +2578,59 @@ fn model_retry_after_restart() {
     );
 }
 
+/// The deep run: three crashes, two faults, two handoffs (a supervisor
+/// restart between them), timers free. Prints the unique state count and each
+/// property's verdict without asserting (the verdicts are recorded in
+/// ARCHITECTURE.md). Not in CI: run with `--ignored --nocapture`, under a
+/// memory cap. `DEEP_CRASHES` / `DEEP_FAULTS` lower the bound to find the
+/// largest one that fits; `DEEP_FAIR=1` makes timers fair.
+#[test]
+#[ignore = "deep run, minutes and gigabytes; see its doc"]
+fn deep_three_crashes_two_faults_two_handoffs() {
+    let env = |k: &str, d: u8| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let proto = Proto {
+        max_crashes: env("DEEP_CRASHES", 3),
+        max_faults: env("DEEP_FAULTS", 2),
+        max_handoffs: 2,
+        restart: true,
+        retry: true,
+        // `DEEP_FAIR=1`: timers fire only when nothing else can progress.
+        fair_timeouts: std::env::var_os("DEEP_FAIR").is_some(),
+        ..main_cfg()
+    };
+    let (c, f) = (proto.max_crashes, proto.max_faults);
+    let started = std::time::Instant::now();
+    let checker = proto.checker().threads(4).spawn_bfs().join();
+    eprintln!(
+        "[deep {c}c {f}f 2h] unique states: {} ({:.0}s)",
+        checker.unique_state_count(),
+        started.elapsed().as_secs_f64()
+    );
+    for p in checker.model().properties() {
+        let found = checker.discovery(p.name).is_some();
+        let verdict = match (&p.expectation, found) {
+            (stateright::Expectation::Sometimes, true) => "reached",
+            (stateright::Expectation::Sometimes, false) => "NOT REACHED",
+            (_, true) => "RED",
+            (_, false) => "green",
+        };
+        eprintln!("[deep {c}c {f}f 2h] {:<46} {verdict}", p.name);
+        if verdict == "RED"
+            && std::env::var_os("DEEP_SHOW").is_some()
+            && let Some(path) = checker.discovery(p.name)
+        {
+            for (i, a) in path.into_actions().iter().enumerate() {
+                eprintln!("    {i:>2}. {a:?}");
+            }
+        }
+    }
+}
+
 /// Mutation probe (see ARCHITECTURE.md): prints the red properties per
 /// configuration without asserting. Run with `--ignored --nocapture`.
 #[test]
@@ -2457,3 +2744,10 @@ fn probe_configs() {
         },
     );
 }
+
+/// The trace checker's view of the model (see `handoff-tests`'
+/// `src/conformance`): when this file is compiled there, it also compiles the
+/// refinement of recorded traces into this world.
+#[cfg(feature = "conformance")]
+#[path = "../../handoff-tests/src/conformance/refine.rs"]
+pub mod refine;

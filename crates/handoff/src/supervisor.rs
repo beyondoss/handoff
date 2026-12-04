@@ -313,6 +313,12 @@ impl Supervisor {
     /// if no journal exists.
     pub fn resume_from_journal(&self) -> Result<Option<StateJournal>> {
         let (mut wait, actions) = sk::resume::start();
+        #[cfg(feature = "trace")]
+        crate::trace::emit(crate::trace::Rec::RStart {
+            t: crate::trace::now_ns(),
+            wait,
+            actions: actions.clone(),
+        });
         let mut pending: VecDeque<sk::resume::Action> = actions.into();
         let mut journal: Option<StateJournal> = None;
         let mut last_err: Option<Error> = None;
@@ -320,6 +326,8 @@ impl Supervisor {
             let action = pending
                 .pop_front()
                 .expect("BUG: resume kernel batch ended without a result-yielding action");
+            #[cfg(feature = "trace")]
+            crate::trace::begin(crate::trace::Act::R(action));
             let event = match action {
                 sk::resume::Action::ReadJournal => match self.journal_path.as_deref() {
                     None => sk::resume::Event::Journal(None),
@@ -384,6 +392,12 @@ impl Supervisor {
                         .expect("BUG: resume kernel returned Err without an error"));
                 }
             };
+            #[cfg(feature = "trace")]
+            crate::trace::end(true);
+            #[cfg(feature = "trace")]
+            let (next, actions) =
+                crate::trace::stepped(wait, event, sk::resume::step, crate::trace::Rec::R);
+            #[cfg(not(feature = "trace"))]
             let (next, actions) = sk::resume::step(wait, event);
             wait = next;
             pending = actions.into();
@@ -725,6 +739,11 @@ impl Run<'_> {
         let guard = ChildGuard::new(child);
         self.successor_pid = guard.id();
         self.successor_start = process::start_id(self.successor_pid);
+        #[cfg(feature = "trace")]
+        crate::trace::emit(crate::trace::Rec::Spawned {
+            t: crate::trace::now_ns(),
+            pid: self.successor_pid,
+        });
         self.guard = Some(guard);
         // Drop our parent-side copy of n_end now that the child has its own
         // duplicate. The kernel keeps the socket alive via the child's FD.
@@ -873,11 +892,20 @@ impl Run<'_> {
 
     fn drive(&mut self) -> Result<HandoffOutcome> {
         let (mut state, actions) = sk::start(self.handoff_id);
+        #[cfg(feature = "trace")]
+        crate::trace::emit(crate::trace::Rec::SStart {
+            t: crate::trace::now_ns(),
+            id: self.handoff_id,
+            state: state.clone(),
+            actions: actions.clone(),
+        });
         let mut pending: VecDeque<sk::Action> = actions.into();
         loop {
             let action = pending
                 .pop_front()
                 .expect("BUG: supervisor kernel batch ended without a result-yielding action");
+            #[cfg(feature = "trace")]
+            crate::trace::begin(crate::trace::Act::S(action.clone()));
             let event: Option<sk::Event> = match action {
                 sk::Action::ConnectO => match self.connect_o() {
                     Ok(link) => {
@@ -1049,7 +1077,13 @@ impl Run<'_> {
                     };
                 }
             };
+            #[cfg(feature = "trace")]
+            crate::trace::end(event.is_some());
             if let Some(event) = event {
+                #[cfg(feature = "trace")]
+                let (next, actions) =
+                    crate::trace::stepped(state, event, sk::step, crate::trace::Rec::S);
+                #[cfg(not(feature = "trace"))]
                 let (next, actions) = sk::step(state, event);
                 state = next;
                 pending = actions.into();

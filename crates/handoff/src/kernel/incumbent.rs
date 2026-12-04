@@ -7,10 +7,12 @@
 
 use crate::crash::points;
 use crate::drainable::{DrainReport, SealReport};
+use crate::kernel::Name;
 use crate::protocol::{HandoffId, Message, PROTO_ACKS, ProtoVersion, short_name};
 
 /// Why a session ended in error. Logged by the shell; `Io` and `Hook` mean
 /// the shell holds the underlying error.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reason {
     /// A read, write, or the Hello exchange failed.
@@ -18,8 +20,20 @@ pub enum Reason {
     /// A consumer hook or a flock acquire failed.
     Hook,
     HandoffInProgress,
-    Unexpected(&'static str),
-    Protocol(&'static str),
+    Unexpected(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
+    Protocol(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
 }
 
 impl std::fmt::Display for Reason {
@@ -35,6 +49,7 @@ impl std::fmt::Display for Reason {
 }
 
 /// How one session ended.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
     /// Commit received after seal: N is the writer, `serve` returns.
@@ -46,6 +61,7 @@ pub enum Outcome {
 }
 
 /// Per-supervisor-session handoff state.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Session {
     pub active: Option<HandoffId>,
@@ -58,6 +74,7 @@ pub struct Session {
 }
 
 /// What the kernel is waiting for.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Wait {
     /// Between sessions: waiting for `Connected` / `ConnectFailed`.
@@ -87,6 +104,7 @@ pub enum Wait {
     Exited,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct State {
     /// The shell holds the data-dir flock.
@@ -116,6 +134,7 @@ impl Default for State {
     }
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
     /// Accepted a connection and the Hello/HelloAck exchange succeeded, at
@@ -160,6 +179,7 @@ pub enum Event {
     SendFailed,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExitKind {
     /// `serve` returns `Ok(())`: the handoff committed.
@@ -178,6 +198,7 @@ pub enum ExitKind {
     SuccessorStuck,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Read one frame. Result-yielding: `Frame`, `Eof` or `ReadFailed`.
@@ -227,7 +248,13 @@ pub enum Action {
     /// Echo a heartbeat. Failure yields `SendFailed`.
     SendHeartbeat,
     /// Crash-injection point (test builds only).
-    Crash(&'static str),
+    Crash(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
     /// Log that the session ended in error.
     SessionError(Reason),
     /// The session loop is over; the cleanup and recovery decisions follow.

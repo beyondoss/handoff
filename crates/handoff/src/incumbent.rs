@@ -160,7 +160,17 @@ where
             let msg = Message::Heartbeat {
                 ts_ms: now_unix_ms(),
             };
-            if write_frame(&writer, chosen, &msg).is_err() {
+            #[cfg(feature = "trace")]
+            let pre = crate::trace::now_ns();
+            let sent = write_frame(&writer, chosen, &msg);
+            #[cfg(feature = "trace")]
+            crate::trace::emit(crate::trace::Rec::Heartbeat {
+                pre,
+                post: crate::trace::now_ns(),
+                ok: sent.is_ok(),
+                incumbent: true,
+            });
+            if sent.is_err() {
                 // Supervisor gone or socket broken — no point continuing.
                 return;
             }
@@ -199,6 +209,19 @@ where
 /// preconditions are caller-enforced; this routine assumes displacing
 /// whatever holds the path is safe at the call site.
 fn bind_replacing(socket_path: &Path, lock: DataDirLock) -> Result<Incumbent> {
+    #[cfg(feature = "trace")]
+    let pre = crate::trace::now_ns();
+    let bound = bind_replacing_untraced(socket_path, lock);
+    #[cfg(feature = "trace")]
+    crate::trace::emit(crate::trace::Rec::Bind {
+        pre,
+        post: crate::trace::now_ns(),
+        ok: bound.is_ok(),
+    });
+    bound
+}
+
+fn bind_replacing_untraced(socket_path: &Path, lock: DataDirLock) -> Result<Incumbent> {
     // Bind onto a staging name and `rename(2)` it into place. This replaces
     // any stale (cold start) or about-to-be-orphaned (after-ready) binding
     // without the window in which the path does not exist, and publishes the
@@ -541,15 +564,15 @@ impl Incumbent {
         mut last_err: Option<Error>,
         drainable: &D,
     ) -> Driven {
-        let (next, actions) = ik::step(std::mem::take(kernel), first);
-        *kernel = next;
-        let mut pending: VecDeque<ik::Action> = actions.into();
+        let mut pending = step(kernel, first);
         // The `PrepareHandoff` just read, until the kernel has decided on it.
         let mut prepared: Option<(HandoffId, u32, u64)> = None;
         loop {
             let action = pending
                 .pop_front()
                 .expect("BUG: incumbent kernel batch ended without a result-yielding action");
+            #[cfg(feature = "trace")]
+            crate::trace::begin(crate::trace::Act::I(action.clone()));
             let event = match action {
                 ik::Action::ReadFrame => {
                     let s = session.as_mut().expect("BUG: read without a session");
@@ -763,10 +786,10 @@ impl Incumbent {
                     return Driven::LockLost(e);
                 }
             };
+            #[cfg(feature = "trace")]
+            crate::trace::end(event.is_some());
             if let Some(event) = event {
-                let (next, actions) = ik::step(std::mem::take(kernel), event);
-                *kernel = next;
-                pending = actions.into();
+                pending = step(kernel, event);
                 // Only a `PrepareHandoff` the kernel took (it is draining for
                 // that id) names the successor O may later kill.
                 if let Some((id, pid, deadline_ms)) = prepared.take()
@@ -782,6 +805,17 @@ impl Incumbent {
             }
         }
     }
+}
+
+/// `ik::step`, recorded when tracing is on.
+fn step(kernel: &mut ik::State, event: ik::Event) -> VecDeque<ik::Action> {
+    let before = std::mem::take(kernel);
+    #[cfg(feature = "trace")]
+    let (next, actions) = crate::trace::stepped(before, event, ik::step, crate::trace::Rec::I);
+    #[cfg(not(feature = "trace"))]
+    let (next, actions) = ik::step(before, event);
+    *kernel = next;
+    actions.into()
 }
 
 /// One live supervisor connection.

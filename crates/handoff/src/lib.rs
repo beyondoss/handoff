@@ -28,6 +28,8 @@ pub mod role;
 pub mod sock;
 pub mod state;
 pub mod supervisor;
+#[cfg(feature = "trace")]
+pub mod trace;
 mod util;
 
 pub use drainable::{DrainReport, Drainable, ReadinessSnapshot, SealReport, StateSnapshot};

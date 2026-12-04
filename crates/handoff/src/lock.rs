@@ -76,6 +76,19 @@ impl DataDirLock {
     /// Acquire the writer lock on `data_dir`. Returns immediately with
     /// [`Error::LockHeld`] if another process holds it.
     pub fn acquire(data_dir: &Path) -> Result<Self> {
+        #[cfg(feature = "trace")]
+        let pre = crate::trace::now_ns();
+        let acquired = Self::acquire_untraced(data_dir);
+        #[cfg(feature = "trace")]
+        crate::trace::emit(crate::trace::Rec::Lock {
+            pre,
+            post: crate::trace::now_ns(),
+            ok: acquired.is_ok(),
+        });
+        acquired
+    }
+
+    fn acquire_untraced(data_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let lock_path = data_dir.join(LOCK_FILE);
         let pid_path = data_dir.join(PID_FILE);

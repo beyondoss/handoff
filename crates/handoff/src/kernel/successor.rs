@@ -5,21 +5,30 @@
 
 use crate::crash::points;
 use crate::drainable::ReadinessSnapshot;
+use crate::kernel::Name;
 use crate::protocol::{
     Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, short_name,
 };
 
 /// Why N's protocol steps failed. The shell maps each to an `Error`.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Failure {
     /// A read or write failed; the shell holds the error.
     Io,
-    Unexpected(&'static str),
+    Unexpected(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
     Protocol(String),
     /// The supervisor aborted before `Begin`.
     Aborted(String),
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Wait {
     Init,
@@ -40,6 +49,7 @@ pub enum Wait {
     Failed,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct State {
     pub wait: Wait,
@@ -57,6 +67,7 @@ impl Default for State {
     }
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
     /// `handshake` was called.
@@ -74,6 +85,7 @@ pub enum Event {
     SendFailed,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Write a frame at protocol version `proto`. Failure yields `SendFailed`.
@@ -89,7 +101,13 @@ pub enum Action {
     /// gone cannot abort, so N, which holds the flock, is the incumbent.
     Announced { supervisor_gone: bool },
     /// Crash-injection point (test builds only).
-    Crash(&'static str),
+    Crash(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
     /// The step failed: the call returns this error.
     Fail(Failure),
 }

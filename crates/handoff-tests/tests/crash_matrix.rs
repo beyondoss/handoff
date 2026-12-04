@@ -63,7 +63,9 @@ fn supervisor_crashes_after_o_hello() {
 /// end — `handshake` returns `BrokenPipe`, N exits. O is undisturbed.
 #[test]
 fn supervisor_crashes_after_spawn_successor() {
-    let fx = fixture!();
+    let fx = fixture!().model_gap(
+        "F1: N handshakes against a supervisor that already crashed; the model has N handshake only with S's HelloN",
+    );
     let primitive = fx.cold_start_primitive().spawn(SPAWN);
     let o_pid = primitive.pid;
 
@@ -447,7 +449,9 @@ fn supervisor_crashes_after_begin_with_slow_successor_converges() {
 /// fails (S has returned), and N, which holds the flock, takes over.
 #[test]
 fn ready_timeout_with_o_gone_leaves_the_successor_to_take_over() {
-    let fx = fixture!();
+    let fx = fixture!().model_gap(
+        "F2: S's Ready read ends in Timeout{wall_clock: false} (supervisor.rs read_one); the model allows that only while awaiting SealComplete",
+    );
     let primitive = fx
         .cold_start_primitive()
         .crash_at(points::O_AFTER_SEAL_COMPLETE_SENT)
@@ -1097,7 +1101,7 @@ fn incumbent_crashes_after_commit_recv() {
 /// supervisor invocation must observe it.
 #[test]
 fn resume_from_journal_fires_only_after_crashed_run() {
-    let fx = fixture!();
+    let fx = fixture!().model_gap("three handoffs in one run; the model's bound is two");
     let _primitive = fx.cold_start_primitive().spawn(SPAWN);
 
     // First handoff: clean. resume_from_journal should be a no-op.
