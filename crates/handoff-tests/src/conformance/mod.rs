@@ -200,7 +200,7 @@ fn io(a: &Act) -> Io {
         Act::S(a) => match a {
             sk::Action::ConnectO | sk::Action::HelloN => Yields(&["Done", "StepFailed"]),
             sk::Action::SpawnN => Yields(&["Spawned", "StepFailed"]),
-            sk::Action::Journal(_) => Fallible("JournalFailed"),
+            sk::Action::Journal(_) | sk::Action::JournalClear => Fallible("JournalFailed"),
             sk::Action::SendPrepare | sk::Action::Send(..) => Fallible("SendFailed"),
             sk::Action::Read { .. } | sk::Action::ReadMore => {
                 Yields(&["Recv", "ReadFailed", "Timeout"])
@@ -209,7 +209,7 @@ fn io(a: &Act) -> Io {
             sk::Action::ProbeOwner => Yields(&["Owner", "OwnerForeign", "OwnerTimeout"]),
             sk::Action::CheckPeer(_) => Yields(&["PeerAlive", "PeerGone"]),
             sk::Action::JournalBestEffort(_)
-            | sk::Action::JournalClear
+            | sk::Action::JournalClearBestEffort
             | sk::Action::SendBestEffort(..)
             | sk::Action::KillChild
             | sk::Action::ForgetChild
@@ -558,16 +558,15 @@ fn push_exec(items: &mut Vec<Item>, act: Act, pre: u64, post: Option<u64>, _: Op
     });
 }
 
-/// Check every trace file in `dir`: the batch rules, then refinement.
-///
-/// With `gap` the refinement is skipped and the reason is printed: a recorded
-/// finding (see [`crate::Fixture::model_gap`]).
-pub fn check(dir: &Path, gap: Option<&str>) -> Result<(), String> {
-    check_processes(&read_dir(dir)?, gap)
+/// Check every trace file in `dir`: the batch rules, then refinement. There is
+/// no way to skip the refinement for a scenario: a trace the model forbids is a
+/// finding to fix in the code or the model.
+pub fn check(dir: &Path) -> Result<(), String> {
+    check_processes(&read_dir(dir)?)
 }
 
 /// [`check`] over records already read.
-pub fn check_processes(procs: &[Process], gap: Option<&str>) -> Result<(), String> {
+pub fn check_processes(procs: &[Process]) -> Result<(), String> {
     if procs.is_empty() {
         return Ok(());
     }
@@ -575,9 +574,5 @@ pub fn check_processes(procs: &[Process], gap: Option<&str>) -> Result<(), Strin
         .iter()
         .map(parse)
         .collect::<Result<Vec<_>, String>>()?;
-    if let Some(why) = gap {
-        eprintln!("conformance: refinement skipped, recorded finding: {why}");
-        return Ok(());
-    }
     model::refine::run(parsed)
 }

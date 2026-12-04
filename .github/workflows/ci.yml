@@ -117,6 +117,22 @@ jobs:
         # conformance test shows the checker rejects a tampered trace.
         run: cargo test -p handoff-tests --test conformance --test crash_matrix --test happy_path --test wire_race --test slow_seal --test stress -- --test-threads=1
 
+  deep-model:
+    name: Deep model run (3 crashes, 2 faults, 2 handoffs)
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Every property, timers free and timers fair
+        # 1.3 million and 300 thousand unique states: a few seconds in a
+        # release build (and under a gigabyte), too slow for the debug-build
+        # `Test` job. Both runs assert every verdict (`check`), so a red
+        # property, or a reachability property that stops being reached, fails.
+        run: cargo test --release -p beyond-handoff --test protocol_model -- --ignored deep_three_crashes_two_faults_two_handoffs
+
   mixed-version:
     name: Mixed versions (0.1.4 against this build)
     runs-on: ubuntu-latest
@@ -144,10 +160,10 @@ jobs:
         run: cargo test -p handoff-tests --test mixed_version -- --ignored --test-threads=1
 
   flake-detection:
-    name: Flake detection (crash matrix × 20)
+    name: Flake detection (crash matrix and hung successor × 20)
     runs-on: ubuntu-latest
     needs: check
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -161,12 +177,15 @@ jobs:
         # `Ready` write to a dying socket and O's flock re-acquire. The
         # convergence assertion holds either way, but `S_AFTER_BEGIN_SENT`
         # would have shipped flaky if we hadn't dedicated a job to it.
-        # 20 reruns surfaces ~5%-rate flakes with >99% confidence.
+        # 20 reruns surfaces ~5%-rate flakes with >99% confidence. The hung
+        # successor test is here for the same reason: N and O race for the
+        # flock when S dies, and the test makes N win by holding S at the
+        # crash point (it failed once on macOS CI when it did not).
         run: |
           set -e
           for i in $(seq 1 20); do
             echo "--- run $i ---"
-            cargo test -p handoff-tests --test crash_matrix -- --test-threads=1 \
+            cargo test -p handoff-tests --test crash_matrix --test hung_successor -- --test-threads=1 \
               || { echo "::error::flake on run $i"; exit 1; }
           done
 

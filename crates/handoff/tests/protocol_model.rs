@@ -11,8 +11,9 @@
 //! failure). Stale ids: no crash, one stale-id frame. Retry: at most one
 //! crash, one fault, an S restart and a second handoff. Timeouts are not
 //! faults: they are nondeterministic events enabled whenever a process is
-//! waiting. Unique states: main 9008, stale ids 13360, retry 29824 (the
-//! variants are smaller). The model is exhaustive within these bounds.
+//! waiting. Unique states: main 8287, stale ids 11833, retry 19941 (the
+//! variants are smaller; the deep run, below, is 1.3 million). The model is
+//! exhaustive within these bounds.
 //!
 //! # What is abstracted
 //!
@@ -52,6 +53,8 @@
 //! | `SCheckPeer`          | `Run::drive` CheckPeer: `peer_gone` (non-blocking peek of O's stream) |
 //! | `SRecv/SEof/STimeout` | `Run::read_one`: `Recv` / `ReadFailed` / `Timeout`              |
 //! | `SRestart`, `SResume` | `Supervisor::resume_from_journal`, `settle_incumbent`, `reap_successor` |
+//! | `SSettle`             | `Supervisor::perform_handoff` finding a journal: the same `resume_from_journal`, before the handoff starts |
+//! | `SProbe`              | `Supervisor::probe_owner`: reports who answered and whether O had exited by then; the kernel decides what that means |
 //! | `SResumeGaveUp`       | `settle_incumbent` reaching `SETTLE_TIMEOUT`                    |
 //! | `OAcceptGhost`        | `Incumbent::serve` accept + `open_session` failing (abandoned connect, journal probe) |
 //! | `ORecv/OEof`          | `read_event`: `Frame` / `Eof`                                   |
@@ -60,6 +63,7 @@
 //! | `OAcqOk/OAcqErr`      | AcquireLock: `DataDirLock::acquire`, and `recover_acquire` for the wait |
 //! | `OTakenOver`          | `recover_acquire` ending: a live process owns the control socket |
 //! | `ORebind`             | `Incumbent::drive` Rebind: `sock::bind_socket` over the path    |
+//! | `NHello`              | `Successor::handshake` against a connection S already closed    |
 //! | `NRecv/NEof`          | `role.rs` `drive`: `read_message` -> `Frame` / `ReadFailed`     |
 //! | `NExec{fail}`         | `role.rs` `drive`: `write_frame` Send; Handshook, Begun, Announced; Fail |
 //! | `NAcquire`            | consumer's `DataDirLock::acquire` after `wait_for_begin` (`crates/handoff-tests/src/bin/primitive.rs`) |
@@ -89,7 +93,10 @@ use uuid::Uuid;
 // World
 // ---------------------------------------------------------------------------
 
-const MAX_PROCS: usize = 3; // P0 = original incumbent, P1/P2 = successors of handoff 1/2
+/// P0 is the original incumbent, P`k` the successor of handoff `k`. The
+/// exhaustive configurations run at most two handoffs, so slot 3 stays dead
+/// there; the trace checker runs up to three (`MAX_HANDOFFS` in its module).
+const MAX_PROCS: usize = 4;
 
 /// The newest protocol version. Links speak `Proto::proto`, which is this
 /// except in the version-1 configuration (a 0.1.x peer on every link).
@@ -144,6 +151,13 @@ struct Proc {
     ghosts: u8,
     /// Ghost for P6: a Commit was decided.
     committed_recv: bool,
+    /// Ghost for P6: the successor (slot) of the handoff whose `Commit` this
+    /// incumbent received. A later handoff has its own successor; P6 is about
+    /// the one O committed to.
+    committed_n: usize,
+    /// The successor (slot) named in the last `PrepareHandoff` this incumbent
+    /// read: the process its `KillSuccessor` signals.
+    named_n: usize,
     /// Ghost for P9: `resume_after_abort` calls since the last drain.
     resumes: u8,
     /// Ghost for P9b: a resume returned Ok since the last drain.
@@ -168,6 +182,8 @@ impl Proc {
             bound: false,
             ghosts: 0,
             committed_recv: false,
+            committed_n: usize::MAX,
+            named_n: usize::MAX,
             resumes: 0,
             resumed_ok: false,
             hung: false,
@@ -182,7 +198,8 @@ struct Sup {
     q: Vec<sk::Action>,
     rk: Option<(sk::resume::Wait, Vec<sk::resume::Action>)>,
     reading: Option<sk::Peer>,
-    restarted: bool,
+    /// How many times S has restarted (died and come back).
+    restarts: u8,
     /// `resume_from_journal` gave up waiting for an incumbent: S does not go
     /// on to a new handoff.
     gave_up: bool,
@@ -194,6 +211,11 @@ struct Sup {
     /// What S's last decisive observation was (`B_*`): the evidence behind
     /// an `Aborted` report.
     basis: u8,
+    /// S is between a decisive observation and its `Return` with only a crash
+    /// point (and S-local actions) in between: no other process's step that
+    /// the report is judged against falls there, S's own death does (see
+    /// `s_fuse`).
+    pinned: bool,
 }
 
 /// S read O's `Resumed` answer to `ResumeAfterAbort`.
@@ -247,6 +269,9 @@ struct W {
     n_idx: usize,
     sock_owner: usize,
     disk: Option<Phase>,
+    /// The successor and incumbent slots the journal on disk names.
+    disk_n: usize,
+    disk_o: usize,
     started: u8,
     crashes: u8,
     faults: u8,
@@ -266,6 +291,13 @@ struct W {
     /// `resume_from_journal` found a live successor it could not identify and
     /// kept the journal.
     reap_failed: bool,
+    /// Removing the journal file fails from now on (a permanent condition: a
+    /// read-only or failing filesystem). One fault.
+    clear_broken: bool,
+    /// A timer fired (a read timeout, a failed Hello exchange, S's probe or
+    /// settle bound, O's takeover bound): a handoff that a timer aborted owes
+    /// no commit (L3).
+    timer_fired: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -311,6 +343,9 @@ enum Act {
         wall: bool,
     },
     SRestart,
+    /// `perform_handoff` finds a journal and runs `resume_from_journal` before
+    /// it starts.
+    SSettle,
     SResume {
         fail: bool,
     },
@@ -345,6 +380,9 @@ enum Act {
         fail: bool,
         what: String,
     },
+    /// N's handshake against a connection S has closed (S died after the
+    /// spawn): the `Hello` write fails or the `HelloAck` read ends.
+    NHello(usize),
     NAcquire(usize),
     NAnnounce(usize),
     NBind(usize),
@@ -362,6 +400,9 @@ struct Proto {
     max_faults: u8,
     max_handoffs: u8,
     restart: bool,
+    /// How many restarts S may take (one in every exhaustive configuration;
+    /// the trace checker allows one per handoff after the first).
+    max_restarts: u8,
     retry: bool,
     /// Timeouts fire only when nothing else can progress.
     fair_timeouts: bool,
@@ -425,6 +466,17 @@ fn kill(w: &mut W, p: usize) {
     w.ps[p] = Proc::dead();
 }
 
+/// S is gone (its process exited or its thread ended): no kernel, no queue, no
+/// connections.
+fn s_die(w: &mut W) {
+    w.s.alive = false;
+    w.s.pinned = false;
+    w.s.k = None;
+    w.s.q.clear();
+    w.s.rk = None;
+    s_drop_conns(w);
+}
+
 fn s_drop_conns(w: &mut W) {
     if let Some(c) = w.ochan.as_mut() {
         c.s_open = false;
@@ -457,6 +509,7 @@ fn local(a: &sk::Action) -> bool {
     matches!(
         a,
         sk::Action::JournalClear
+            | sk::Action::JournalClearBestEffort
             | sk::Action::Crash(_)
             | sk::Action::ForgetChild
             | sk::Action::ReleaseChild
@@ -481,11 +534,35 @@ fn s_fuse(w: &mut W) {
     if !w.s.q[..ret].iter().all(local) {
         return;
     }
-    let mut batch: Vec<sk::Action> = w.s.q.drain(..=ret).collect();
-    if batch[..ret].contains(&sk::Action::JournalClear) {
-        w.disk = None;
+    // A crash point is where S can die between the observation and the
+    // report (a test build's `_exit`; no step of another process that the
+    // report is judged against falls there): the part before it runs with the
+    // observation, and S stays pinned until its `Return`, taking only its own
+    // steps (or dying).
+    let cut = w.s.q[..ret]
+        .iter()
+        .position(|a| matches!(a, sk::Action::Crash(_)))
+        .unwrap_or(ret);
+    let batch: Vec<sk::Action> = w.s.q.drain(..cut).collect();
+    for a in &batch {
+        match a {
+            sk::Action::JournalClear if w.clear_broken => {
+                // The strict clear failed: the rest of the batch is dropped.
+                w.s.q.clear();
+                s_feed(w, sk::Event::JournalFailed);
+                return;
+            }
+            sk::Action::JournalClear | sk::Action::JournalClearBestEffort if !w.clear_broken => {
+                w.disk = None
+            }
+            _ => {}
+        }
     }
-    if let Some(sk::Action::Return(d)) = batch.pop() {
+    if cut < ret {
+        w.s.pinned = true;
+        return;
+    }
+    if let Some(sk::Action::Return(d)) = w.s.q.pop() {
         s_return(w, d);
     }
 }
@@ -507,6 +584,7 @@ fn s_return(w: &mut W, done: sk::Done) {
     w.s.outcome = Some(done);
     w.s.k = None;
     w.s.q.clear();
+    w.s.pinned = false;
     s_drop_conns(w);
 }
 
@@ -639,6 +717,25 @@ impl Proto {
             && w.ps[o].iq.is_empty()
     }
 
+    /// O (the incumbent S is handing off from) has exited: the answer that
+    /// `Supervisor::probe_owner` reads first.
+    fn o_gone(w: &W) -> bool {
+        w.o_idx >= MAX_PROCS || !w.ps[w.o_idx].alive
+    }
+
+    /// The incumbent the journal on disk names has exited
+    /// (`Supervisor::settle_incumbent`; by pid alone where there is no start id).
+    fn journaled_o_gone(w: &W) -> bool {
+        w.disk_o >= MAX_PROCS || !w.ps[w.disk_o].alive
+    }
+
+    /// `resume_from_journal`'s probe would settle: an incumbent accepts, and
+    /// it is the journaled one or that one is gone. (A probe the kernel is not
+    /// satisfied by is issued again; the settle bound may elapse over those.)
+    fn settle_satisfied(w: &W) -> bool {
+        Proto::accepting(w) && (w.sock_owner == w.disk_o || Proto::journaled_o_gone(w))
+    }
+
     /// A live successor that has not bound the control socket yet: it may
     /// still become the incumbent.
     fn can_bind(w: &W) -> bool {
@@ -704,9 +801,16 @@ impl Proto {
                     && !s.gave_up
                     && (w.started == 0
                         || (self.retry
-                            && (s.restarted || !matches!(s.outcome, Some(sk::Done::Committed)))));
+                            && (s.restarts > 0
+                                || !matches!(s.outcome, Some(sk::Done::Committed)))));
                 if can_start {
-                    out.push(Act::SStart);
+                    // `perform_handoff` settles a journal it finds before it
+                    // starts (`Supervisor::perform_handoff`).
+                    out.push(if w.disk.is_some() {
+                        Act::SSettle
+                    } else {
+                        Act::SStart
+                    });
                 }
             }
             if let Some(head) = s.q.first() {
@@ -788,7 +892,7 @@ impl Proto {
             {
                 out.push(Act::SResume { fail: false });
             }
-        } else if self.restart && !s.restarted {
+        } else if self.restart && s.restarts < self.max_restarts {
             out.push(Act::SRestart);
         }
         // ---- processes
@@ -863,9 +967,12 @@ impl Proto {
                 if let Some(head) = pr.nq.first() {
                     match head {
                         nk::Action::ReadFrame => {
-                            if let Some(c) = &w.nchan
-                                && w.n_idx == p
-                            {
+                            if w.n_idx != p {
+                                // S's end of this N's connection went with the
+                                // handoff it belonged to (a later one spawned
+                                // its own): the read ends.
+                                out.push(Act::NEof(p));
+                            } else if let Some(c) = &w.nchan {
                                 if !c.s2p.is_empty() {
                                     out.push(Act::NRecv(p));
                                 } else if !c.s_open {
@@ -880,7 +987,7 @@ impl Proto {
                                 what: lbl(head),
                             });
                             if matches!(other, nk::Action::Send { .. })
-                                && matches!(&w.nchan, Some(c) if !c.s_open)
+                                && (w.n_idx != p || matches!(&w.nchan, Some(c) if !c.s_open))
                             {
                                 out.push(Act::NExec {
                                     p,
@@ -890,6 +997,11 @@ impl Proto {
                             }
                         }
                     }
+                } else if k.wait == nk::Wait::Init
+                    && (w.n_idx != p || matches!(&w.nchan, Some(c) if !c.s_open))
+                {
+                    // S is gone before it ever said `HelloAck`.
+                    out.push(Act::NHello(p));
                 } else if matches!(k.wait, nk::Wait::Begun { .. }) {
                     if pr.cons == Cons::Idle {
                         out.push(Act::NAcquire(p));
@@ -907,13 +1019,17 @@ impl Proto {
         let s = &w.s;
         if s.alive
             && matches!(&s.rk, Some((_, q)) if q.first() == Some(&sk::resume::Action::ProbeIncumbent))
-            && !Proto::accepting(w)
+            && !Proto::settle_satisfied(w)
         {
             out.push(Act::SResumeGaveUp);
         }
         // O's takeover wait times out only once S has stopped reporting that N
-        // owns the socket (S's bound is the shorter, see `OWNER_PROBE_TIMEOUT`).
-        let s_probing = s.alive && s.q.first() == Some(&sk::Action::ProbeOwner);
+        // owns the socket: S's probe is bounded from the instant it began to
+        // send the `Commit`, and that bound is the shorter (see
+        // `OWNER_PROBE_TIMEOUT` and the const assertion beside it). The model's
+        // commit window is S's `AwaitOwner` state, which `commit` enters in the
+        // same step that queues the `Commit` send.
+        let s_probing = s.alive && s.k.as_ref().is_some_and(|k| k.wait == sk::Wait::AwaitOwner);
         for p in 0..MAX_PROCS {
             if w.ps[p].alive
                 && matches!(
@@ -948,13 +1064,15 @@ impl Proto {
                         out.push(Act::SHelloFail);
                     }
                 }
-                sk::Action::Read { awaiting, .. } => {
+                sk::Action::Read { .. } | sk::Action::ReadMore => {
+                    // The wall clock, or the liveness bound: `read_one` also
+                    // ends in `Timeout { wall_clock: false }` when the
+                    // per-read timeout, clamped to what is left of the wall
+                    // deadline, is the one that elapses (and the liveness
+                    // bound applies to every read, not only the seal wait).
                     out.push(Act::STimeout { wall: true });
-                    if *awaiting == sk::Awaiting::SealComplete {
-                        out.push(Act::STimeout { wall: false });
-                    }
+                    out.push(Act::STimeout { wall: false });
                 }
-                sk::Action::ReadMore => out.push(Act::STimeout { wall: true }),
                 _ => {}
             }
         }
@@ -975,7 +1093,7 @@ impl Model for Proto {
     type Action = Act;
 
     fn init_states(&self) -> Vec<W> {
-        let mut ps = [Proc::dead(), Proc::dead(), Proc::dead()];
+        let mut ps: [Proc; MAX_PROCS] = std::array::from_fn(|_| Proc::dead());
         ps[0].alive = true;
         ps[0].cons = Cons::Serving;
         ps[0].inc = Some(ik::State::new());
@@ -986,12 +1104,13 @@ impl Model for Proto {
                 q: vec![],
                 rk: None,
                 reading: None,
-                restarted: false,
+                restarts: 0,
                 gave_up: false,
                 facts: 0,
                 got_ready: false,
                 outcome: None,
                 basis: 0,
+                pinned: false,
             },
             ps,
             flock: Some(0),
@@ -1001,6 +1120,8 @@ impl Model for Proto {
             n_idx: usize::MAX,
             sock_owner: 0,
             disk: None,
+            disk_n: usize::MAX,
+            disk_o: usize::MAX,
             started: 0,
             crashes: 0,
             faults: 0,
@@ -1012,10 +1133,38 @@ impl Model for Proto {
             hangs: 0,
             answered_at: 0,
             reap_failed: false,
+            clear_broken: false,
+            timer_fired: false,
         }]
     }
 
     fn actions(&self, w: &W, out: &mut Vec<Act>) {
+        if w.s.alive && w.s.pinned {
+            // Only S's own steps, or its death, between the observation and
+            // the report, and the steps that cannot change what the report is
+            // judged against: an idle incumbent's end of an abandoned
+            // connection (a probe, `Ext::ClientGhost`).
+            let mut all = vec![];
+            self.progress_acts(w, &mut all);
+            if self.ext != 0 {
+                self.ext_actions(w, &mut all);
+            }
+            let idle = |p: usize| {
+                w.ps[p]
+                    .inc
+                    .as_ref()
+                    .is_some_and(|k| k.wait == ik::Wait::Idle)
+            };
+            out.extend(all.into_iter().filter(|a| match a {
+                Act::SExec { .. } | Act::OAcceptGhost(_) | Act::Ext(Ext::ClientGhost(_)) => true,
+                Act::OExec { p, .. } => idle(*p),
+                _ => false,
+            }));
+            if w.crashes < self.max_crashes {
+                out.push(Act::Crash(if self.embedded { Who::SPanic } else { Who::S }));
+            }
+            return;
+        }
         self.progress_acts(w, out);
         if self.prompt_n {
             let is_n = |a: &Act| {
@@ -1024,6 +1173,7 @@ impl Model for Proto {
                     Act::NRecv(_)
                         | Act::NEof(_)
                         | Act::NExec { .. }
+                        | Act::NHello(_)
                         | Act::NAcquire(_)
                         | Act::NAnnounce(_)
                         | Act::NBind(_)
@@ -1052,6 +1202,7 @@ impl Model for Proto {
                         | Act::NRecv(_)
                         | Act::NEof(_)
                         | Act::NExec { .. }
+                        | Act::NHello(_)
                         | Act::NAcquire(_)
                         | Act::NAnnounce(_)
                         | Act::NBind(_)
@@ -1154,6 +1305,9 @@ impl Model for Proto {
             Act::SStart => {
                 w.started += 1;
                 let id = hid(w.started);
+                // This handoff's successor is the next slot, not yet spawned
+                // (so not alive): the previous handoff's N is not it.
+                w.n_idx = w.started as usize;
                 w.s.facts = 0;
                 w.s.got_ready = false;
                 w.s.reading = None;
@@ -1174,6 +1328,7 @@ impl Model for Proto {
                 s_feed(&mut w, sk::Event::Done { proto: self.proto });
             }
             Act::SConnectFail { ghost } => {
+                w.timer_fired |= ghost;
                 w.s.q.remove(0);
                 if ghost {
                     let o = w.sock_owner;
@@ -1222,6 +1377,7 @@ impl Model for Proto {
                 s_feed(&mut w, sk::Event::Done { proto: self.proto });
             }
             Act::SHelloFail => {
+                w.timer_fired = true;
                 w.s.q.remove(0);
                 s_feed(&mut w, sk::Event::StepFailed);
             }
@@ -1246,17 +1402,25 @@ impl Model for Proto {
                 // is dropped after the `Hello`.
                 let owner = w.sock_owner;
                 w.ps[owner].ghosts = (w.ps[owner].ghosts + 1).min(2);
+                let o_gone = Proto::o_gone(&w);
                 let ev = if owner == w.n_idx {
-                    sk::Event::Owner(sk::Peer::N)
+                    sk::Event::Owner {
+                        peer: sk::Peer::N,
+                        o_gone,
+                    }
                 } else if owner == w.o_idx {
                     w.s.basis = B_PROBED_O;
-                    sk::Event::Owner(sk::Peer::O)
+                    sk::Event::Owner {
+                        peer: sk::Peer::O,
+                        o_gone,
+                    }
                 } else {
-                    sk::Event::OwnerForeign
+                    sk::Event::OwnerForeign { o_gone }
                 };
                 s_feed(&mut w, ev);
             }
             Act::SOwnerTimeout => {
+                w.timer_fired = true;
                 w.s.q.remove(0);
                 s_feed(&mut w, sk::Event::OwnerTimeout);
             }
@@ -1310,6 +1474,7 @@ impl Model for Proto {
                 s_feed(&mut w, sk::Event::ReadFailed("eof".into()));
             }
             Act::STimeout { wall } => {
+                w.timer_fired = true;
                 let head = w.s.q.remove(0);
                 if let sk::Action::Read { peer, .. } = head {
                     w.s.reading = Some(peer);
@@ -1318,10 +1483,14 @@ impl Model for Proto {
             }
             Act::SRestart => {
                 w.s.alive = true;
-                w.s.restarted = true;
+                w.s.restarts += 1;
                 w.s.gave_up = false;
                 w.s.k = None;
                 w.s.q.clear();
+                let (rw, rq) = sk::resume::start();
+                w.s.rk = Some((rw, rq));
+            }
+            Act::SSettle => {
                 let (rw, rq) = sk::resume::start();
                 w.s.rk = Some((rw, rq));
             }
@@ -1338,7 +1507,7 @@ impl Model for Proto {
                             Some(r::Event::JournalReadFailed)
                         } else {
                             Some(r::Event::Journal(
-                                w.disk.map(|p| (hid(w.started), p, Some(w.n_idx as u32))),
+                                w.disk.map(|p| (hid(w.started), p, Some(w.disk_n as u32))),
                             ))
                         }
                     }
@@ -1348,12 +1517,16 @@ impl Model for Proto {
                         let o = w.sock_owner;
                         debug_assert!(Proto::accepting(&w));
                         w.ps[o].ghosts = (w.ps[o].ghosts + 1).min(2);
-                        Some(r::Event::Probed(o as u32))
+                        Some(r::Event::Probed {
+                            pid: o as u32,
+                            from_incumbent: o == w.disk_o,
+                            incumbent_gone: Proto::journaled_o_gone(&w),
+                        })
                     }
                     r::Action::ReapSuccessor => {
                         // Called only once an incumbent other than N
                         // answered: N holds nothing and cannot take over.
-                        let n = w.n_idx;
+                        let n = w.disk_n;
                         debug_assert!(w.sock_owner != n);
                         if w.ps[n].alive && self.no_start_id {
                             // Alive, identity unknowable: nothing is killed.
@@ -1368,7 +1541,7 @@ impl Model for Proto {
                         }
                     }
                     r::Action::DeleteJournal => {
-                        if fail {
+                        if fail || w.clear_broken {
                             Some(r::Event::DeleteFailed)
                         } else {
                             w.disk = None;
@@ -1392,6 +1565,7 @@ impl Model for Proto {
                 }
             }
             Act::SResumeGaveUp => {
+                w.timer_fired = true;
                 let (rw, _) = w.s.rk.take().expect("rk");
                 let (_, _) = sk::resume::step(rw, sk::resume::Event::ProbeTimedOut);
                 w.s.gave_up = true;
@@ -1411,6 +1585,10 @@ impl Model for Proto {
                 if matches!(&m, Message::Commit { handoff_id } if k.session.active == Some(*handoff_id))
                 {
                     w.ps[p].committed_recv = true;
+                    w.ps[p].committed_n = w.n_idx;
+                }
+                if let Message::PrepareHandoff { successor_pid, .. } = &m {
+                    w.ps[p].named_n = *successor_pid as usize;
                 }
                 o_feed(&mut w, p, ik::Event::Frame(m));
             }
@@ -1455,7 +1633,7 @@ impl Model for Proto {
                         if w.ps[p].resumed_ok {
                             w.viol |= V_P9B;
                         }
-                        if w.ps[p].committed_recv && w.ps[w.n_idx].alive {
+                        if w.ps[p].committed_recv && w.ps[w.ps[p].committed_n].alive {
                             w.viol |= V_P6;
                         }
                         if ok {
@@ -1473,7 +1651,7 @@ impl Model for Proto {
             }
             Act::OAcqOk(p) => {
                 w.ps[p].iq.remove(0);
-                if w.ps[p].committed_recv && w.ps[w.n_idx].alive {
+                if w.ps[p].committed_recv && w.ps[w.ps[p].committed_n].alive {
                     w.viol |= V_P6;
                 }
                 w.flock = Some(p);
@@ -1488,6 +1666,7 @@ impl Model for Proto {
                 o_feed(&mut w, p, ik::Event::TakenOver);
             }
             Act::OTimeout(p) => {
+                w.timer_fired = true;
                 w.ps[p].iq.remove(0);
                 o_feed(&mut w, p, ik::Event::TakeoverTimedOut);
             }
@@ -1497,7 +1676,7 @@ impl Model for Proto {
                     // It bound in the meantime: it is the incumbent, not hung.
                     ik::Event::TakenOver
                 } else {
-                    let n = w.n_idx;
+                    let n = w.ps[p].named_n;
                     if w.ps[n].alive {
                         kill(&mut w, n);
                     }
@@ -1533,7 +1712,8 @@ impl Model for Proto {
                             if matches!(msg, Message::Ready { .. }) {
                                 w.ps[p].ready_sent = true;
                             }
-                            if let Some(c) = w.nchan.as_mut()
+                            if w.n_idx == p
+                                && let Some(c) = w.nchan.as_mut()
                                 && c.s_open
                             {
                                 c.p2s.push(msg);
@@ -1545,6 +1725,16 @@ impl Model for Proto {
                     nk::Action::Fail(_) => kill(&mut w, p),
                     nk::Action::ReadFrame => unreachable!(),
                 }
+            }
+            Act::NHello(p) => {
+                n_feed(
+                    &mut w,
+                    p,
+                    nk::Event::Handshake {
+                        pid: p as u32,
+                        build_id: vec![],
+                    },
+                );
             }
             Act::NAcquire(p) => {
                 if w.flock.is_none() {
@@ -1626,11 +1816,7 @@ impl Model for Proto {
                         // if the kernel had not disarmed it.
                         let armed =
                             who == Who::SPanic && w.s.k.as_ref().is_some_and(|k| k.child_armed);
-                        w.s.alive = false;
-                        w.s.k = None;
-                        w.s.q.clear();
-                        w.s.rk = None;
-                        s_drop_conns(&mut w);
+                        s_die(&mut w);
                         if armed {
                             let n = w.n_idx;
                             kill(&mut w, n);
@@ -1639,11 +1825,7 @@ impl Model for Proto {
                     Who::P(p) => {
                         kill(&mut w, p);
                         if with_s {
-                            w.s.alive = false;
-                            w.s.k = None;
-                            w.s.q.clear();
-                            w.s.rk = None;
-                            s_drop_conns(&mut w);
+                            s_die(&mut w);
                         }
                     }
                 }
@@ -1773,9 +1955,16 @@ impl Model for Proto {
                 }
                 (0..MAX_PROCS).filter(|&p| Proto::serving(w, p)).count() == 1
             }),
+            // After a restart a new handoff commits. A timer that fires in it
+            // (and none need, but any may when timers are free) ends it in an
+            // abort or an error, so with free timers the runs where one fired
+            // owe only what L1 and P10 already say: exactly one process serves
+            // and S's report is true. With fair timers a timer fires only where
+            // nothing else can progress, so the commit is owed in every run.
             Property::always("L3 retry-completes", |m, w: &W| {
                 if !m.terminal(w)
-                    || !w.s.restarted
+                    || (w.timer_fired && !m.fair_timeouts)
+                    || w.s.restarts == 0
                     || w.reap_failed
                     || w.crashes != 1
                     || w.victim != Some(Victim::S)
@@ -1784,6 +1973,15 @@ impl Model for Proto {
                     return true;
                 }
                 matches!(w.s.outcome, Some(sk::Done::Committed)) && Proto::serving(w, w.n_idx)
+            }),
+            // A `Committed` report is made over a clear journal (the clear runs
+            // before the `Return`), unless removing the file fails: then the
+            // journal stays at `Committed` and the next handoff or restart
+            // settles it.
+            Property::always("L5 committed-clears-journal", |_, w: &W| {
+                !matches!(w.s.outcome, Some(sk::Done::Committed))
+                    || w.clear_broken
+                    || w.disk.is_none()
             }),
             // Reachability: the checks above are not vacuous.
             Property::sometimes("reach: committed, N serving", |m, w: &W| {
@@ -1836,6 +2034,16 @@ impl Model for Proto {
                     && w.victim == Some(Victim::Exact)
                     && Proto::serving(w, 1)
             }),
+            Property::sometimes(
+                "reach-embedded: committed, O exited, N serving",
+                |m, w: &W| {
+                    m.terminal(w)
+                        && w.crashes == 0
+                        && !w.ps[0].alive
+                        && !w.s.alive
+                        && Proto::serving(w, 1)
+                },
+            ),
             Property::sometimes("reach-embedded: S panicked, O serving again", |m, w: &W| {
                 m.terminal(w)
                     && w.victim == Some(Victim::S)
@@ -1845,9 +2053,10 @@ impl Model for Proto {
             }),
             Property::sometimes(
                 "reach-nostartid: restart kept the journal over an orphan",
-                |m, w: &W| {
-                    m.terminal(w) && w.reap_failed && w.disk.is_some() && w.ps[w.n_idx].alive
-                },
+                // Not at quiescence: the orphan the journal names exits on its own
+                // once it reads the end of S's connection; the state reached is
+                // the restart that found it still there.
+                |_, w: &W| w.reap_failed && w.disk.is_some() && w.ps[w.disk_n].alive,
             ),
             Property::sometimes("reach: O gave up its flock re-acquire", |m, w: &W| {
                 m.terminal(w) && !w.ps[0].alive && w.crashes == 1 && w.victim == Some(Victim::S)
@@ -1906,9 +2115,23 @@ impl Proto {
                     s_feed(w, sk::Event::JournalFailed);
                 } else {
                     w.disk = Some(p);
+                    w.disk_n = w.n_idx;
+                    w.disk_o = w.o_idx;
                 }
             }
-            sk::Action::JournalClear => w.disk = None,
+            sk::Action::JournalClear => {
+                if w.clear_broken {
+                    w.s.q.clear();
+                    s_feed(w, sk::Event::JournalFailed);
+                } else {
+                    w.disk = None;
+                }
+            }
+            sk::Action::JournalClearBestEffort => {
+                if !w.clear_broken {
+                    w.disk = None;
+                }
+            }
             sk::Action::SendPrepare => {
                 let m = Message::PrepareHandoff {
                     handoff_id: hid(w.started),
@@ -2002,7 +2225,13 @@ impl Proto {
                 gc(&mut w.ochan);
             }
             ik::Action::NextSession => {}
-            ik::Action::Exit(_) => kill(w, p),
+            ik::Action::Exit(_) => {
+                kill(w, p);
+                // An embedded supervisor is a thread of this process.
+                if self.embedded && p == 0 {
+                    s_die(w);
+                }
+            }
             ik::Action::ReadFrame
             | ik::Action::CallDrain { .. }
             | ik::Action::CallSeal
@@ -2061,8 +2290,8 @@ enum Ext {
     /// `Incumbent::bind_after_ready` failed after `Ready`: the embedder
     /// propagates and N exits.
     NBindFail(usize),
-    /// `JournalClear` failed: logged and ignored, the journal stays.
-    SClearFail,
+    /// Removing the journal file fails from now on.
+    ClearBroken,
     /// A consumer hook panicked: the unwinding process is gone like any
     /// other (its flock and sockets close).
     HookPanic(usize),
@@ -2135,12 +2364,8 @@ impl Proto {
                 }
             }
         }
-        if self.ext & EXT_CLEAR_FAIL != 0
-            && faults_left
-            && w.s.alive
-            && w.s.q.first() == Some(&sk::Action::JournalClear)
-        {
-            out.push(Act::Ext(Ext::SClearFail));
+        if self.ext & EXT_CLEAR_FAIL != 0 && faults_left && !w.clear_broken {
+            out.push(Act::Ext(Ext::ClearBroken));
         }
     }
 
@@ -2168,9 +2393,9 @@ impl Proto {
                 w.faults += 1;
                 kill(&mut w, p);
             }
-            Ext::SClearFail => {
+            Ext::ClearBroken => {
                 w.faults += 1;
-                w.s.q.remove(0);
+                w.clear_broken = true;
             }
             Ext::HookPanic(p) => return self.next_state(&w, Act::Crash(Who::P(p))),
         }
@@ -2209,6 +2434,15 @@ fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'s
                 p.name,
                 if reached { "reached" } else { "NOT REACHED" }
             );
+            // `REACH_SHOW=<name prefix>` prints how a reachability property
+            // is reached.
+            if let (Some(path), Ok(want)) = (d, std::env::var("REACH_SHOW"))
+                && p.name.starts_with(&want)
+            {
+                for (i, a) in path.into_actions().iter().enumerate() {
+                    eprintln!("    {i:>2}. {a:?}");
+                }
+            }
             if reached == unreached.contains(&p.name) {
                 bad.push(p.name);
             }
@@ -2245,6 +2479,7 @@ fn main_cfg() -> Proto {
         max_faults: 2,
         max_handoffs: 1,
         restart: false,
+        max_restarts: 1,
         retry: false,
         fair_timeouts: false,
         inject: false,
@@ -2266,12 +2501,13 @@ fn main_cfg() -> Proto {
 
 /// The effects the main bound abstracts away, as interleavable transitions
 /// (see [`Ext`]), at the main bound (two crashes, two faults), every property
-/// as written. One property goes red, from one effect (the next test pins it
-/// to it): L2, when `JournalClear` fails after an aborted handoff the journal
-/// stays (documented: the next supervisor start settles it), so the abort has
-/// not restored everything. `bind_after_ready` failing is green: O leaves on
-/// `Commit` only once it sees N own the control socket, and takes the flock
-/// back when N died first.
+/// as written. All hold. A journal that cannot be removed (`ClearBroken`)
+/// used to turn L2 red: the abort was reported over a journal that stayed.
+/// Now the strict `JournalClear` before an `Aborted` report fails the handoff
+/// with an error instead (the journal is then settled by the next handoff or
+/// restart), so an `Aborted` outcome always leaves it clear.
+/// `bind_after_ready` failing is green: O leaves on `Commit` only once it sees
+/// N own the control socket, and takes the flock back when N died first.
 #[test]
 fn model_one_handoff_ext_effects() {
     check(
@@ -2280,7 +2516,7 @@ fn model_one_handoff_ext_effects() {
             ext: EXT_ALL,
             ..main_cfg()
         },
-        &["L2 abort-restores"],
+        &[],
         &[],
     );
 }
@@ -2310,7 +2546,7 @@ fn model_one_handoff_ext_effects_version_one_links() {
             proto: 1,
             ..main_cfg()
         },
-        &["L2 abort-restores"],
+        &[],
         &["reach: aborted, S reports O's failed resume"],
     );
 }
@@ -2414,7 +2650,10 @@ fn model_embedded() {
             ..main_cfg()
         },
         &[],
-        &[],
+        // S is a thread of O's process: it dies when O exits, so it cannot
+        // observe O gone and never reports `Committed` (the process exiting is
+        // the report; see `reach-embedded: committed`).
+        &["reach: committed, N serving"],
     );
 }
 
@@ -2472,7 +2711,7 @@ fn model_embedded_hung_successor() {
             ..main_cfg()
         },
         &[],
-        &[],
+        &["reach: committed, N serving"],
     );
 }
 
@@ -2579,56 +2818,48 @@ fn model_retry_after_restart() {
 }
 
 /// The deep run: three crashes, two faults, two handoffs (a supervisor
-/// restart between them), timers free. Prints the unique state count and each
-/// property's verdict without asserting (the verdicts are recorded in
-/// ARCHITECTURE.md). Not in CI: run with `--ignored --nocapture`, under a
-/// memory cap. `DEEP_CRASHES` / `DEEP_FAULTS` lower the bound to find the
-/// largest one that fits; `DEEP_FAIR=1` makes timers fair.
-#[test]
-#[ignore = "deep run, minutes and gigabytes; see its doc"]
-fn deep_three_crashes_two_faults_two_handoffs() {
+/// restart between them). `DEEP_CRASHES` / `DEEP_FAULTS` lower the bound and
+/// `DEEP_SHOW=1` prints the counterexamples of a red property, for finding the
+/// largest bound that fits in memory or reading a failure; the bound asserted
+/// in CI is the default.
+fn deep_proto(fair: bool) -> Proto {
     let env = |k: &str, d: u8| {
         std::env::var(k)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let proto = Proto {
+    Proto {
         max_crashes: env("DEEP_CRASHES", 3),
         max_faults: env("DEEP_FAULTS", 2),
         max_handoffs: 2,
         restart: true,
         retry: true,
-        // `DEEP_FAIR=1`: timers fire only when nothing else can progress.
-        fair_timeouts: std::env::var_os("DEEP_FAIR").is_some(),
+        fair_timeouts: fair,
         ..main_cfg()
-    };
-    let (c, f) = (proto.max_crashes, proto.max_faults);
-    let started = std::time::Instant::now();
-    let checker = proto.checker().threads(4).spawn_bfs().join();
-    eprintln!(
-        "[deep {c}c {f}f 2h] unique states: {} ({:.0}s)",
-        checker.unique_state_count(),
-        started.elapsed().as_secs_f64()
-    );
-    for p in checker.model().properties() {
-        let found = checker.discovery(p.name).is_some();
-        let verdict = match (&p.expectation, found) {
-            (stateright::Expectation::Sometimes, true) => "reached",
-            (stateright::Expectation::Sometimes, false) => "NOT REACHED",
-            (_, true) => "RED",
-            (_, false) => "green",
-        };
-        eprintln!("[deep {c}c {f}f 2h] {:<46} {verdict}", p.name);
-        if verdict == "RED"
-            && std::env::var_os("DEEP_SHOW").is_some()
-            && let Some(path) = checker.discovery(p.name)
-        {
-            for (i, a) in path.into_actions().iter().enumerate() {
-                eprintln!("    {i:>2}. {a:?}");
-            }
-        }
     }
+}
+
+/// Timers free: any timer may fire at any moment. Every property holds. Release
+/// build, a few seconds and 1.3 million unique states (`ci.yml` runs it).
+#[test]
+#[ignore = "deep run: release build (ci.yml `deep-model`), `-- --ignored`"]
+fn deep_three_crashes_two_faults_two_handoffs() {
+    check("deep", deep_proto(false), &[], &[]);
+}
+
+/// Timers fair: a timer fires only when nothing else can progress. Every
+/// property holds. About 300 thousand unique states.
+#[test]
+#[ignore = "deep run: release build (ci.yml `deep-model`), `-- --ignored`"]
+fn deep_three_crashes_two_faults_two_handoffs_fair_timers() {
+    check(
+        "deep-fair",
+        deep_proto(true),
+        &[],
+        // Reaching it takes a timer that fires while something can still progress.
+        &["reach: aborted after Begin, O resumed"],
+    );
 }
 
 /// Mutation probe (see ARCHITECTURE.md): prints the red properties per
@@ -2659,6 +2890,15 @@ fn probe_configs() {
         ..infallible.clone()
     };
     probe("main", main_cfg());
+    probe(
+        "ext",
+        Proto {
+            ext: EXT_ALL,
+            ..main_cfg()
+        },
+    );
+    probe("deep", deep_proto(false));
+    probe("deep-fair", deep_proto(true));
     probe(
         "retry-no-start-id",
         Proto {

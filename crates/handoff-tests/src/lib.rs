@@ -95,9 +95,6 @@ pub struct Fixture {
     /// Check those records against the kernels and the model when the fixture
     /// drops (see [`conformance`]).
     check_trace: bool,
-    /// A recorded finding: the model forbids this scenario's trace (the batch
-    /// rules still hold). Says why.
-    model_gap: Option<&'static str>,
     pub primitive_binary: PathBuf,
     pub supervisor_binary: PathBuf,
     /// Binary to cold-start as the initial incumbent, when it is not
@@ -145,7 +142,6 @@ impl Fixture {
             logs,
             trace_dir,
             check_trace: true,
-            model_gap: None,
             primitive_binary,
             supervisor_binary,
             incumbent_binary: None,
@@ -153,17 +149,11 @@ impl Fixture {
         }
     }
 
-    /// This scenario's trace is one the model forbids, recorded as a finding:
-    /// the batch rules are still checked, the refinement is not. `why` names
-    /// the finding. Remove the call when the model or the code is fixed.
-    pub fn model_gap(mut self, why: &'static str) -> Self {
-        self.model_gap = Some(why);
-        self
-    }
-
     /// Skip the trace check on drop: for runs the model's bound does not cover
-    /// (more than two handoffs) or whose processes do not trace (0.1.x
-    /// binaries).
+    /// (more than three handoffs: the stress test's hundred) or whose
+    /// processes do not trace (0.1.x binaries). The scenarios allowed to call
+    /// this are listed in `tests/conformance.rs`
+    /// (`no_scenario_is_exempt_from_the_model`).
     pub fn without_trace_check(mut self) -> Self {
         self.check_trace = false;
         self
@@ -187,6 +177,7 @@ impl Fixture {
             resume_fails: false,
             seal_delay_ms: 0,
             drain_delay_ms: 0,
+            exit_delay_ms: 0,
             stall: None,
         }
     }
@@ -328,7 +319,7 @@ impl Fixture {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        if let Err(e) = conformance::check(&self.trace_dir, self.model_gap) {
+        if let Err(e) = conformance::check(&self.trace_dir) {
             panic!("trace does not conform: {e}");
         }
     }
@@ -353,6 +344,7 @@ pub struct PrimitiveBuilder<'a> {
     resume_fails: bool,
     seal_delay_ms: u64,
     drain_delay_ms: u64,
+    exit_delay_ms: u64,
     stall: Option<(&'static str, Duration)>,
 }
 
@@ -399,6 +391,14 @@ impl PrimitiveBuilder<'_> {
         self
     }
 
+    /// Stay alive this long after `serve` returned (a handoff committed to a
+    /// successor that owns the control socket), as a process with a slow
+    /// teardown does, then write the `incumbent-exiting` marker and exit.
+    pub fn exit_delay(mut self, delay: Duration) -> Self {
+        self.exit_delay_ms = delay.as_millis() as u64;
+        self
+    }
+
     /// Spawn the primitive subprocess. Blocks until the primitive has
     /// written its `serving.marker`, or `timeout` elapses.
     pub fn spawn(self, ready_timeout: Duration) -> Process {
@@ -426,6 +426,7 @@ impl PrimitiveBuilder<'_> {
             )
             .env("HANDOFF_SEAL_DELAY_MS", self.seal_delay_ms.to_string())
             .env("HANDOFF_DRAIN_DELAY_MS", self.drain_delay_ms.to_string())
+            .env("HANDOFF_EXIT_DELAY_MS", self.exit_delay_ms.to_string())
             .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(open_log(&log_path))

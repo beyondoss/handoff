@@ -79,8 +79,16 @@ pub enum Action {
     Journal(Phase),
     /// Persist `phase`; a failure is logged and ignored.
     JournalBestEffort(Phase),
-    /// Delete the journal; a failure is logged and ignored.
+    /// Delete the journal. Failure yields `JournalFailed`: an `Aborted` report
+    /// is made only over a clear journal, so one that cannot be cleared ends
+    /// in an error instead (O serves, N is gone, the journal names the
+    /// handoff, and the next handoff or restart settles it).
     JournalClear,
+    /// Delete the journal; a failure is logged and ignored. For a `Committed`
+    /// report, where an error would misreport a handoff that took: the
+    /// journal then stays at `Committed`, which the next handoff or restart
+    /// settles.
+    JournalClearBestEffort,
     /// Send `PrepareHandoff` to O with the remaining budget. Failure yields `SendFailed`.
     SendPrepare,
     /// Send to a peer. Failure yields `SendFailed`.
@@ -108,10 +116,12 @@ pub enum Action {
     DisarmChild,
     /// Wait until some process answers `Hello` as the incumbent on the control
     /// socket, for at most a bound shorter than O's own takeover bound (see
-    /// `OWNER_PROBE_TIMEOUT` and `incumbent::COMMIT_TAKEOVER` in the shell).
-    /// Yields `Owner(peer)` for the process that answered (N or O, told apart
-    /// by the pid in its `Hello`), `OwnerForeign` for any other pid, or
-    /// `OwnerTimeout`.
+    /// `OWNER_PROBE_TIMEOUT` and `incumbent::COMMIT_TAKEOVER` in the shell,
+    /// which measures it from the instant the `Commit` was sent). Yields
+    /// `Owner` for the process that answered (N or O, told apart by the pid in
+    /// its `Hello`, and whether O had exited when it did), `OwnerForeign` for
+    /// any other pid, or `OwnerTimeout`. The kernel decides what an answer
+    /// means: a probe it is not satisfied by is issued again.
     ProbeOwner,
     Crash(
         #[cfg_attr(
@@ -144,10 +154,18 @@ pub enum Event {
     /// `CheckPeer`: the peer's connection is open / closed.
     PeerAlive,
     PeerGone,
-    /// `ProbeOwner`: this peer answered as the incumbent.
-    Owner(Peer),
-    /// `ProbeOwner`: a process that is neither O nor N answered.
-    OwnerForeign,
+    /// `ProbeOwner`: this peer answered as the incumbent. `o_gone`: O had
+    /// exited (a zombie counts) before it answered; read first, so "O was gone,
+    /// then N answered" is the order the report rests on.
+    Owner {
+        peer: Peer,
+        o_gone: bool,
+    },
+    /// `ProbeOwner`: a process that is neither O nor N answered (`o_gone` as
+    /// for `Owner`).
+    OwnerForeign {
+        o_gone: bool,
+    },
     /// `ProbeOwner`: nobody answered within the bound.
     OwnerTimeout,
     ReadFailed(String),
@@ -234,7 +252,12 @@ fn abort_and_clear(s: &mut State, a: &mut Vec<Action>, reason: &str, done: Done)
     abort_n(a, s.id, reason);
     a.push(Action::KillChild);
     s.child_armed = false;
-    a.push(Action::JournalClear);
+    // Only an `Aborted` report promises a clear journal.
+    a.push(if matches!(done, Done::Aborted(_)) {
+        Action::JournalClear
+    } else {
+        Action::JournalClearBestEffort
+    });
     a.push(Action::Return(done));
     s.wait = Wait::Finished;
 }
@@ -279,9 +302,13 @@ fn abort_tail(s: &mut State, a: &mut Vec<Action>, reason: String) {
 /// Commit O to N. Neither `Commit` nor N being alive is the report: O does not
 /// exit on `Commit` until it sees N own the control socket (and takes the
 /// flock back if N died first), so what S reports is what it then observes:
-/// the process that owns the control socket, by the pid in its `Hello`.
-/// Nothing is read after that observation, so a process that dies after it
-/// died after the report.
+/// the process that owns the control socket, by the pid in its `Hello`, once O
+/// has exited or answered. Nothing is read after that observation, so a
+/// process that dies after it died after the report.
+///
+/// The journal stays at `Committed` until that observation: it is the record
+/// that a commit is unresolved, and a restart or the next handoff settles it
+/// (see [`resume`]) before anything else starts.
 fn commit(s: &mut State, a: &mut Vec<Action>) {
     // Disarm before the Commit write: a dead O must not get N killed.
     a.push(Action::DisarmChild);
@@ -292,8 +319,6 @@ fn commit(s: &mut State, a: &mut Vec<Action>) {
     ));
     a.push(Action::Crash(points::S_AFTER_COMMIT_SENT));
     a.push(Action::JournalBestEffort(Phase::Committed));
-    a.push(Action::JournalClear);
-    a.push(Action::Crash(points::S_AFTER_JOURNAL_CLEAR));
     a.push(Action::ProbeOwner);
     s.wait = Wait::AwaitOwner;
 }
@@ -458,20 +483,42 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             s.wait = Wait::Finished;
         }
 
-        // N owns the control socket: the handoff is committed. O saw the same
-        // and exits (or sees N die first and takes the flock back).
-        (Wait::AwaitOwner, Event::Owner(Peer::N)) => {
+        // N answers while O still runs: not resolved. O is parked in its
+        // takeover wait and can still act (take the flock back if N dies, kill
+        // the successor it was told about), and whatever starts next would run
+        // over it. Look again.
+        (
+            Wait::AwaitOwner,
+            Event::Owner {
+                peer: Peer::N,
+                o_gone: false,
+            }
+            | Event::OwnerForeign { o_gone: false },
+        ) => a.push(Action::ProbeOwner),
+        // N owns the control socket and O is gone: the handoff is committed
+        // and resolved, so the journal that recorded the commit goes.
+        (
+            Wait::AwaitOwner,
+            Event::Owner {
+                peer: Peer::N,
+                o_gone: true,
+            },
+        ) => {
+            a.push(Action::JournalClearBestEffort);
+            a.push(Action::Crash(points::S_AFTER_JOURNAL_CLEAR));
             a.push(Action::Return(Done::Committed));
             s.wait = Wait::Finished;
         }
         // N died after `Ready` and O took its flock back: O is the incumbent.
-        (Wait::AwaitOwner, Event::Owner(Peer::O)) => {
+        (Wait::AwaitOwner, Event::Owner { peer: Peer::O, .. }) => {
+            a.push(Action::JournalClear);
             a.push(Action::Return(Done::Aborted(
                 "successor exited after Ready".to_string(),
             )));
             s.wait = Wait::Finished;
         }
-        (Wait::AwaitOwner, Event::OwnerForeign) => {
+        // Unresolved: the journal stays at `Committed` for the settle.
+        (Wait::AwaitOwner, Event::OwnerForeign { o_gone: true }) => {
             a.push(Action::Return(Done::Err(Failure::Unexpected(
                 "incumbent that is neither O nor N",
             ))));
@@ -483,6 +530,11 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                 "successor to take over the control socket",
             ))));
             s.wait = Wait::Finished;
+        }
+
+        // The strict clear before an `Aborted` report failed.
+        (Wait::Finished, Event::JournalFailed) => {
+            a.push(Action::Return(Done::Err(Failure::Io)));
         }
 
         (Wait::AbortTail, Event::SendFailed(_) | Event::JournalFailed) => {
@@ -509,7 +561,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                 error,
             }),
         ) if got == id => {
-            a.push(Action::JournalClear);
+            a.push(Action::JournalClearBestEffort);
             a.push(Action::Return(Done::ResumeFailed(error)));
             s.wait = Wait::Finished;
         }
@@ -571,8 +623,14 @@ pub mod resume {
         /// The journal read: `None` when there is no journal (or none configured).
         Journal(Option<(HandoffId, Phase, Option<u32>)>),
         JournalReadFailed,
-        /// An incumbent answered on the control socket: the pid in its `Hello`.
-        Probed(u32),
+        /// An incumbent answered on the control socket: the pid in its `Hello`,
+        /// whether it is the incumbent the journal names (so O resumed), and
+        /// whether that incumbent had exited when it answered (read first).
+        Probed {
+            pid: u32,
+            from_incumbent: bool,
+            incumbent_gone: bool,
+        },
         /// Nobody answered within the settle bound.
         ProbeTimedOut,
         /// The successor is gone (or was never ours to signal).
@@ -591,8 +649,10 @@ pub mod resume {
         ReadJournal,
         /// Wait until an incumbent answers on the control socket: connect, read
         /// the `Hello`, drop the connection (so whoever answered runs its
-        /// session-close recovery), retrying until the settle bound. Yields
-        /// `Probed` or `ProbeTimedOut`.
+        /// session-close recovery), retrying until the settle bound (measured
+        /// from the first probe of this resume, not from each). Yields
+        /// `Probed` or `ProbeTimedOut`. The kernel decides what an answer
+        /// means: one it is not satisfied by is probed for again.
         ProbeIncumbent,
         /// Kill and wait out the journaled successor, unless the journaled pid
         /// is not the process that was spawned (a reused pid). Yields `Reaped`,
@@ -621,10 +681,22 @@ pub mod resume {
             }
             (Wait::Read, Event::JournalReadFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             // N is the incumbent: leave it. Anything else, N is an orphan.
-            (Wait::Probe(Some(n)), Event::Probed(owner)) if owner != n => {
+            // An answer from anything but the journaled incumbent counts only
+            // once that incumbent is gone: until then it is parked in its
+            // takeover or recovery wait and can still act, and the handoff that
+            // starts after this settle would run over it.
+            (
+                Wait::Probe(n),
+                Event::Probed {
+                    from_incumbent: false,
+                    incumbent_gone: false,
+                    ..
+                },
+            ) => (Wait::Probe(n), vec![Action::ProbeIncumbent]),
+            (Wait::Probe(Some(n)), Event::Probed { pid, .. }) if pid != n => {
                 (Wait::Reap, vec![Action::ReapSuccessor])
             }
-            (Wait::Probe(_), Event::Probed(_)) => (Wait::Delete, vec![Action::DeleteJournal]),
+            (Wait::Probe(_), Event::Probed { .. }) => (Wait::Delete, vec![Action::DeleteJournal]),
             (Wait::Probe(_), Event::ProbeTimedOut) => {
                 (Wait::Finished, vec![Action::ReturnTimedOut])
             }
@@ -633,6 +705,59 @@ pub mod resume {
             (Wait::Delete, Event::DeleteOk) => (Wait::Finished, vec![Action::ReturnJournal]),
             (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn probing(successor: Option<u32>) -> Wait {
+            let (w, a) = step(
+                Wait::Read,
+                Event::Journal(Some((HandoffId::new(), Phase::Committed, successor))),
+            );
+            assert_eq!(a, vec![Action::ProbeIncumbent]);
+            w
+        }
+
+        /// An answer from anything but the journaled incumbent counts only once
+        /// that incumbent is gone: until then it is parked and can still act, and
+        /// the handoff that starts after the settle would run over it.
+        #[test]
+        fn a_settle_waits_for_the_journaled_incumbent() {
+            let w = probing(Some(7));
+            // N answers while O still runs: probe again.
+            let (w2, a) = step(
+                w,
+                Event::Probed {
+                    pid: 7,
+                    from_incumbent: false,
+                    incumbent_gone: false,
+                },
+            );
+            assert_eq!(w2, w);
+            assert_eq!(a, vec![Action::ProbeIncumbent]);
+            // O gone: N is the incumbent, the journal goes.
+            let (_, a) = step(
+                w,
+                Event::Probed {
+                    pid: 7,
+                    from_incumbent: false,
+                    incumbent_gone: true,
+                },
+            );
+            assert_eq!(a, vec![Action::DeleteJournal]);
+            // O answers itself: it resumed, so the journaled successor is an orphan.
+            let (_, a) = step(
+                w,
+                Event::Probed {
+                    pid: 3,
+                    from_incumbent: true,
+                    incumbent_gone: false,
+                },
+            );
+            assert_eq!(a, vec![Action::ReapSuccessor]);
         }
     }
 }
@@ -695,6 +820,127 @@ mod tests {
         assert!(
             a.iter()
                 .any(|x| matches!(x, Action::Return(Done::Aborted(_))))
+        );
+    }
+
+    fn awaiting_owner() -> State {
+        let id = HandoffId::new();
+        let s = State {
+            wait: Wait::CheckReady,
+            id,
+            child_armed: true,
+            o_proto: 2,
+        };
+        let (s, a) = step(s, Event::ChildAlive);
+        assert_eq!(s.wait, Wait::AwaitOwner);
+        // The commit does not clear the journal: it is the record that the
+        // commit is unresolved.
+        assert!(
+            !a.iter()
+                .any(|x| matches!(x, Action::JournalClear | Action::JournalClearBestEffort))
+        );
+        assert!(a.contains(&Action::JournalBestEffort(Phase::Committed)));
+        assert_eq!(a.last(), Some(&Action::ProbeOwner));
+        s
+    }
+
+    fn clears_before_return(a: &[Action]) -> Option<Action> {
+        let ret = a.iter().position(|x| matches!(x, Action::Return(_)))?;
+        a[..ret]
+            .iter()
+            .find(|x| matches!(x, Action::JournalClear | Action::JournalClearBestEffort))
+            .cloned()
+    }
+
+    /// The journal goes only once the commit has resolved, and the clear is the
+    /// strict one exactly where the report promises a clear journal.
+    #[test]
+    fn the_journal_is_cleared_when_the_commit_resolves_not_before() {
+        let (_, a) = step(
+            awaiting_owner(),
+            Event::Owner {
+                peer: Peer::N,
+                o_gone: true,
+            },
+        );
+        assert_eq!(
+            clears_before_return(&a),
+            Some(Action::JournalClearBestEffort)
+        );
+        assert!(a.contains(&Action::Return(Done::Committed)));
+        for o_gone in [true, false] {
+            let (_, a) = step(
+                awaiting_owner(),
+                Event::Owner {
+                    peer: Peer::O,
+                    o_gone,
+                },
+            );
+            assert_eq!(clears_before_return(&a), Some(Action::JournalClear));
+            assert!(matches!(a.last(), Some(Action::Return(Done::Aborted(_)))));
+        }
+        // Unresolved: it stays for the settle.
+        for ev in [Event::OwnerTimeout, Event::OwnerForeign { o_gone: true }] {
+            let (_, a) = step(awaiting_owner(), ev);
+            assert_eq!(clears_before_return(&a), None);
+            assert!(matches!(a.last(), Some(Action::Return(Done::Err(_)))));
+        }
+    }
+
+    /// N answering while O still runs is not a resolved commit: O is parked in
+    /// its takeover wait and can still act, and what starts next would run over
+    /// it. The kernel looks again, and reports `Committed` only for an answer
+    /// that came after O had exited.
+    #[test]
+    fn n_answering_beside_a_running_o_is_not_a_commit() {
+        for ev in [
+            Event::Owner {
+                peer: Peer::N,
+                o_gone: false,
+            },
+            Event::OwnerForeign { o_gone: false },
+        ] {
+            let (s, a) = step(awaiting_owner(), ev);
+            assert_eq!(s.wait, Wait::AwaitOwner);
+            assert_eq!(a, vec![Action::ProbeOwner]);
+        }
+    }
+
+    /// An `Aborted` report is made only over a clear journal: when the clear
+    /// fails the handoff ends in an error instead.
+    #[test]
+    fn an_abort_is_not_reported_over_a_journal_that_stays() {
+        let id = HandoffId::new();
+        let s = State {
+            wait: Wait::ReadSeal,
+            id,
+            child_armed: true,
+            o_proto: 2,
+        };
+        let (s, a) = step(
+            s,
+            Event::Recv(Message::SealFailed {
+                handoff_id: id,
+                error: "boom".into(),
+                partial_state: String::new(),
+            }),
+        );
+        assert_eq!(clears_before_return(&a), Some(Action::JournalClear));
+        assert!(matches!(a.last(), Some(Action::Return(Done::Aborted(_)))));
+        let (s, a) = step(s, Event::JournalFailed);
+        assert_eq!(s.wait, Wait::Finished);
+        assert_eq!(a, vec![Action::Return(Done::Err(Failure::Io))]);
+        // A report that is an error anyway does not depend on the clear.
+        let s = State {
+            wait: Wait::ReadSeal,
+            id,
+            child_armed: true,
+            o_proto: 2,
+        };
+        let (_, a) = step(s, Event::Timeout { wall_clock: true });
+        assert_eq!(
+            clears_before_return(&a),
+            Some(Action::JournalClearBestEffort)
         );
     }
 

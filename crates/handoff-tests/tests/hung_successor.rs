@@ -21,6 +21,12 @@ fn o_reaps_a_hung_successor_after_the_supervisor_is_lost() {
         .successor_hangs_after_flock()
         .deadline(Duration::from_secs(2))
         .drain_grace(Duration::from_secs(1))
+        // N and O race for the flock the moment S is gone: O re-acquires it on
+        // seeing EOF, N takes it after reading `Begin`. Either is a valid
+        // outcome of the protocol (`supervisor_crashes_after_begin_sent_converges`
+        // takes both), but this scenario needs N to hold it and hang, so S
+        // stays connected, and O stays out of it, until N has had its turn.
+        .stall_supervisor_at(points::S_AFTER_BEGIN_SENT, Duration::from_secs(2))
         .crash_supervisor_at(points::S_AFTER_BEGIN_SENT)
         .run(HANDOFF);
     exit.assert_crashed_at(&fx, points::S_AFTER_BEGIN_SENT);

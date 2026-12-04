@@ -11,7 +11,8 @@ from memory, never from git, so uncommitted edits to the kernels survive.
     python3 crates/handoff/tests/mutants/run.py            # all mutants
     python3 crates/handoff/tests/mutants/run.py M7 M13     # some
 
-`CARGO` overrides the cargo command (e.g. a resource-capped wrapper).
+`CARGO` overrides the cargo command (e.g. a resource-capped wrapper). The probe
+is a release build: it includes the deep configurations (millions of states).
 Exit status is non-zero if a pattern no longer matches or a mutant stays green.
 """
 import ast
@@ -38,7 +39,7 @@ exec(open(os.path.join(os.path.dirname(__file__), "mutants.py")).read())
 
 def probe():
     r = subprocess.run(
-        CARGO + ["test", "-p", "beyond-handoff", "--test", "protocol_model",
+        CARGO + ["test", "--release", "-p", "beyond-handoff", "--test", "protocol_model",
                  "--", "--ignored", "--nocapture", "probe_configs"],
         cwd=ROOT, capture_output=True, text=True, timeout=1800)
     out = r.stdout + r.stderr

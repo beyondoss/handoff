@@ -25,6 +25,10 @@ run = "cargo test --workspace --tests"
 [tasks."test:model:rs"]
 run = "cargo test -p beyond-handoff --test protocol_model"
 
+[tasks."test:model:deep:rs"]
+description = "Deep model run: 3 crashes, 2 faults, 2 handoffs, timers free and fair (release, seconds)"
+run = "cargo test --release -p beyond-handoff --test protocol_model -- --ignored deep_three_crashes_two_faults_two_handoffs"
+
 [tasks."test:mutants:rs"]
 description = "Kernel mutant sweep: every property's mutant must turn it red (minutes)"
 run = "python3 crates/handoff/tests/mutants/run.py"

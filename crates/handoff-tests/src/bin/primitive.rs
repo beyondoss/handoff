@@ -13,6 +13,7 @@
 //! | `HANDOFF_RESUME_FAILS`   | `"1"` → `Drainable::resume_after_abort` returns Err |
 //! | `HANDOFF_HANG_AFTER_FLOCK`| `"1"` → a successor holds the flock and hangs for ever (hung init) |
 //! | `HANDOFF_ACQUIRE_WAIT`   | `"1"` → a successor reaches the flock 300ms late and then retries (up to 30s) instead of failing at once |
+//! | `HANDOFF_EXIT_DELAY_MS`  | the cold-start incumbent stays alive this long after a committed handoff before it exits |
 //!
 //! Markers emitted (under `HANDOFF_MARKER_DIR`):
 //!
@@ -23,6 +24,7 @@
 //! - `drain-called.marker`        — `Drainable::drain` entered
 //! - `seal-called.marker`         — `Drainable::seal` entered
 //! - `resume-called.marker`       — `Drainable::resume_after_abort` entered
+//! - `incumbent-exiting.marker`   — the cold-start incumbent's `serve` returned and its exit delay (if any) is over
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -60,6 +62,15 @@ fn run_cold_start(data_dir: &std::path::Path, control_socket: &std::path::Path) 
     incumbent
         .serve(TestDrainable::from_env())
         .context("serve")?;
+    // `serve` returned `Ok`: the handoff committed and a successor owns the
+    // control socket. A slow teardown keeps this process alive a while longer.
+    if let Ok(ms) = std::env::var("HANDOFF_EXIT_DELAY_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+        && ms > 0
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    write_marker("incumbent-exiting");
     Ok(())
 }
 

@@ -42,11 +42,14 @@ const PROBE_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// crashed handoff: O waits out a successor's init before it resumes, and a
 /// successor that outlives S takes over once it is ready.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long after `Commit` S waits for the process that owns the control socket
-/// to identify itself before it gives up on reporting (the outcome is then
-/// unknown: O's own takeover wait decides it). Shorter than O's
-/// [`crate::incumbent::COMMIT_TAKEOVER`], so S has stopped reporting that N owns
-/// the socket before O may kill N.
+/// How long after `Commit` S waits to be able to say how the commit ended: the
+/// process that owns the control socket answers `Hello` and, if it is N, O has
+/// exited. Measured from the instant S began to send the `Commit`, so it is
+/// always the shorter of the two clocks: shorter than O's
+/// [`crate::incumbent::COMMIT_TAKEOVER`], which starts when O has read the
+/// `Commit`. S has stopped reporting that N owns the socket before O may kill N.
+/// When it elapses the outcome is unknown, the journal stays at `Committed`,
+/// and the next handoff or restart settles it.
 const OWNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// One attempt of that wait. A connection made before N has bound lands on O's
 /// old socket, which O is not accepting on; a short attempt retries onto N's.
@@ -278,6 +281,17 @@ impl Supervisor {
             .try_lock()
             .map_err(|_| Error::HandoffInProgress)?;
 
+        // A handoff that did not end clean (a restart, an earlier handoff that
+        // returned with its commit unresolved or an error) leaves its journal.
+        // Nothing starts over it: a parked incumbent could still act on the
+        // handoff that has ended, and a successor that was never reaped could
+        // take the flock this one releases. Settle it first.
+        if let Some(path) = &self.journal_path
+            && matches!(StateJournal::read(path), Ok(Some(_)))
+        {
+            self.resume_from_journal()?;
+        }
+
         let handoff_id = HandoffId::new();
         let started_instant = Instant::now();
         let total_deadline_at = started_instant + spec.deadline;
@@ -290,6 +304,9 @@ impl Supervisor {
             total_deadline_at,
             o: None,
             o_pid: 0,
+            o_start: None,
+            commit_at: None,
+            owner_probes: 0,
             n: None,
             guard: None,
             child: None,
@@ -322,6 +339,8 @@ impl Supervisor {
         let mut pending: VecDeque<sk::resume::Action> = actions.into();
         let mut journal: Option<StateJournal> = None;
         let mut last_err: Option<Error> = None;
+        let mut probes = 0u32;
+        let mut settle_deadline: Option<Instant> = None;
         loop {
             let action = pending
                 .pop_front()
@@ -345,17 +364,28 @@ impl Supervisor {
                     },
                 },
                 sk::resume::Action::ProbeIncumbent => {
-                    if let Some(j) = journal.as_ref() {
+                    if let Some(j) = journal.as_ref()
+                        && probes == 0
+                    {
                         tracing::warn!(
                             handoff_id = %j.handoff_id,
                             phase = ?j.phase,
                             "found prior handoff state on disk; settling it before clearing"
                         );
                     }
-                    match self.settle_incumbent() {
-                        Some(pid) => sk::resume::Event::Probed(pid),
-                        None => sk::resume::Event::ProbeTimedOut,
+                    // `ProbeIncumbent` follows a journal that was read. The
+                    // bound is the resume's, not each probe's: the kernel
+                    // probes again over an answer it is not satisfied by.
+                    if probes > 0 {
+                        std::thread::sleep(SETTLE_POLL);
                     }
+                    probes += 1;
+                    let o = journal
+                        .as_ref()
+                        .map_or((0, None), |j| (j.incumbent_pid, j.incumbent_start));
+                    let deadline = *settle_deadline.get_or_insert(Instant::now() + SETTLE_TIMEOUT);
+                    self.settle_incumbent(o, deadline)
+                        .unwrap_or(sk::resume::Event::ProbeTimedOut)
                 }
                 sk::resume::Action::ReapSuccessor => {
                     match journal.as_ref().map_or(Ok(()), |j| self.reap_successor(j)) {
@@ -425,8 +455,8 @@ impl Supervisor {
         }
     }
 
-    /// Wait until an incumbent answers on the control socket and return the pid
-    /// in its `Hello`; `None` if none does within [`SETTLE_TIMEOUT`].
+    /// Wait until an incumbent answers on the control socket, until `deadline`
+    /// (`None` if none does).
     ///
     /// Each attempt connects, reads the `Hello` and drops the connection, so
     /// whoever answered observes EOF and an incumbent that lost its supervisor
@@ -434,15 +464,34 @@ impl Supervisor {
     /// (it is waiting for the flock or still initializing), so a refusal or a
     /// silent connection is retried: the incumbent that answers is the one that
     /// holds the flock.
-    fn settle_incumbent(&self) -> Option<u32> {
-        let deadline = Instant::now() + SETTLE_TIMEOUT;
+    ///
+    /// `o` is the incumbent the journaled handoff left (pid and, where the
+    /// platform can read one, start id): the answer says whether it is that one
+    /// and whether it had exited when it answered. What that means is the
+    /// kernel's: an answer from another process while it still runs is not a
+    /// settled handoff (it may be parked in its takeover or recovery wait, and
+    /// the next handoff would run over it), and the kernel asks again. Without a
+    /// start id the pid alone decides: a reused pid makes the wait run to the
+    /// deadline and fail, which is the safe side.
+    fn settle_incumbent(
+        &self,
+        o: (u32, Option<u64>),
+        deadline: Instant,
+    ) -> Option<sk::resume::Event> {
         loop {
-            if let Some(pid) = self.incumbent_hello(PROBE_HELLO_TIMEOUT) {
-                return Some(pid);
-            }
+            // The bound first: answers the kernel is not satisfied by keep
+            // coming while the journaled incumbent still runs.
             if Instant::now() >= deadline {
-                tracing::warn!("no incumbent answered while settling the prior handoff");
+                tracing::warn!("the prior handoff did not settle in time");
                 return None;
+            }
+            let incumbent_gone = !process::is_running(o.0, o.1);
+            if let Some(pid) = self.incumbent_hello(PROBE_HELLO_TIMEOUT) {
+                return Some(sk::resume::Event::Probed {
+                    pid,
+                    from_incumbent: pid == o.0,
+                    incumbent_gone,
+                });
             }
             std::thread::sleep(SETTLE_POLL);
         }
@@ -473,25 +522,40 @@ impl Supervisor {
         None
     }
 
-    /// After a `Commit`: wait until a process answers as the incumbent and say
-    /// which one it is, by the pid in its `Hello`. `o_pid` and `n_pid` are the
-    /// pids O and N announced.
-    fn probe_owner(&self, o_pid: u32, n_pid: u32) -> sk::Event {
-        let deadline = Instant::now() + OWNER_PROBE_TIMEOUT;
+    /// After a `Commit`: wait for a process to answer as the incumbent and
+    /// report which one it is, by the pid in its `Hello`, and whether O had
+    /// exited when it answered (`o` is O's pid and start id, `n_pid` N's). The
+    /// bound is measured from `commit_at`, the instant S began to send the
+    /// `Commit`. What the answer means is the kernel's: an answer from N while
+    /// O still runs is not a resolved commit, and the kernel asks again.
+    fn probe_owner(&self, o: (u32, Option<u64>), n_pid: u32, commit_at: Instant) -> sk::Event {
+        let deadline = commit_at + OWNER_PROBE_TIMEOUT;
         loop {
+            // The bound first: answers the kernel is not satisfied by keep
+            // coming (N beside a running O), and no answer may be reported
+            // after it (see `OWNER_PROBE_TIMEOUT`).
+            if Instant::now() >= deadline {
+                tracing::warn!("the commit did not resolve in time");
+                return sk::Event::OwnerTimeout;
+            }
+            // O's state is read before the answer: "O was gone, then N
+            // answered" is the order that makes N the sole incumbent.
+            let o_gone = !process::is_running(o.0, o.1);
             let left = deadline.saturating_duration_since(Instant::now());
             if let Some(pid) = self.incumbent_hello(OWNER_PROBE_ATTEMPT.min(left)) {
-                return if pid == n_pid {
-                    sk::Event::Owner(sk::Peer::N)
-                } else if pid == o_pid {
-                    sk::Event::Owner(sk::Peer::O)
+                return if pid == o.0 {
+                    sk::Event::Owner {
+                        peer: sk::Peer::O,
+                        o_gone,
+                    }
+                } else if pid == n_pid {
+                    sk::Event::Owner {
+                        peer: sk::Peer::N,
+                        o_gone,
+                    }
                 } else {
-                    sk::Event::OwnerForeign
+                    sk::Event::OwnerForeign { o_gone }
                 };
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!("no incumbent answered after the commit");
-                return sk::Event::OwnerTimeout;
             }
             std::thread::sleep(CONNECT_POLL);
         }
@@ -516,7 +580,7 @@ impl Supervisor {
             return Ok(());
         }
         let Some(start) = j.successor_start.filter(|_| process::START_ID_SUPPORTED) else {
-            return if pid_alive(pid) {
+            return if process::pid_alive(pid) {
                 tracing::error!(
                     pid,
                     "successor of a crashed handoff is alive and cannot be identified"
@@ -626,32 +690,37 @@ impl Supervisor {
         &self,
         handoff_id: HandoffId,
         phase: Phase,
-        successor_pid: u32,
-        successor_start: Option<u64>,
+        incumbent: (u32, Option<u64>),
+        successor: (u32, Option<u64>),
         started_at_unix_ms: u64,
     ) -> Result<()> {
         if let Some(path) = &self.journal_path {
             StateJournal {
                 handoff_id,
                 phase,
-                incumbent_pid: std::process::id(),
-                successor_pid: Some(successor_pid),
+                incumbent_pid: incumbent.0,
+                successor_pid: Some(successor.0),
                 started_at_unix_ms,
-                successor_start,
+                successor_start: successor.1,
+                incumbent_start: incumbent.1,
             }
             .write_atomic(path)?;
         }
         Ok(())
     }
 
-    fn journal_clear(&self) {
-        if let Some(path) = &self.journal_path
-            && let Err(e) = StateJournal::delete(path)
-        {
+    fn journal_clear(&self) -> Result<()> {
+        match &self.journal_path {
+            Some(path) => StateJournal::delete(path),
+            None => Ok(()),
+        }
+    }
+
+    fn journal_clear_best_effort(&self) {
+        if let Err(e) = self.journal_clear() {
             tracing::warn!(
                 error = %e,
-                path = %path.display(),
-                "failed to clear handoff journal; next supervisor start will see stale state"
+                "failed to clear handoff journal; the next handoff or supervisor start settles it"
             );
         }
     }
@@ -675,6 +744,13 @@ struct Run<'a> {
     o: Option<Link>,
     /// The pid O announced in its `Hello`.
     o_pid: u32,
+    /// O's start id, read when it connected, so that "O is gone" is not
+    /// fooled by a reused pid.
+    o_start: Option<u64>,
+    /// When S began to send the `Commit`: the origin of the probe's bound.
+    commit_at: Option<Instant>,
+    /// `ProbeOwner` actions run so far.
+    owner_probes: u32,
     n: Option<Link>,
     /// N, until the kernel kills or disarms it. Its `Drop` only matters on a
     /// panic: every normal path ends in `KillChild` or `DisarmChild`.
@@ -724,6 +800,7 @@ impl Run<'_> {
             None,
         )?;
         self.o_pid = o_pid;
+        self.o_start = process::start_id(o_pid);
         Ok(Link {
             stream,
             acc,
@@ -780,8 +857,8 @@ impl Run<'_> {
         self.sup.journal_set(
             self.handoff_id,
             phase,
-            self.successor_pid,
-            self.successor_start,
+            (self.o_pid, self.o_start),
+            (self.successor_pid, self.successor_start),
             self.started_unix_ms,
         )
     }
@@ -939,8 +1016,19 @@ impl Run<'_> {
                     }
                     None
                 }
-                sk::Action::JournalClear => {
-                    self.sup.journal_clear();
+                sk::Action::JournalClear => match self.sup.journal_clear() {
+                    Ok(()) => None,
+                    Err(e) => {
+                        tracing::warn!(
+                            handoff_id = %self.handoff_id, error = %e,
+                            "failed to clear the journal; not reporting an abort over it"
+                        );
+                        self.last_err = Some(e);
+                        Some(sk::Event::JournalFailed)
+                    }
+                },
+                sk::Action::JournalClearBestEffort => {
+                    self.sup.journal_clear_best_effort();
                     None
                 }
                 sk::Action::SendPrepare => {
@@ -961,6 +1049,7 @@ impl Run<'_> {
                 }
                 sk::Action::SendBestEffort(peer, msg) => {
                     if let Message::Commit { .. } = msg {
+                        self.commit_at = Some(Instant::now());
                         tracing::info!(
                             target: events::COMMIT,
                             handoff_id = %self.handoff_id,
@@ -1007,7 +1096,20 @@ impl Run<'_> {
                     })
                 }
                 sk::Action::ProbeOwner => {
-                    Some(self.sup.probe_owner(self.o_pid, self.successor_pid))
+                    // The kernel asks again over an answer it is not satisfied
+                    // by: not in a tight loop against the incumbent's accept.
+                    if self.owner_probes > 0 {
+                        std::thread::sleep(CONNECT_POLL);
+                    }
+                    self.owner_probes += 1;
+                    Some(
+                        self.sup.probe_owner(
+                            (self.o_pid, self.o_start),
+                            self.successor_pid,
+                            self.commit_at
+                                .expect("BUG: ProbeOwner before the Commit was sent"),
+                        ),
+                    )
                 }
                 sk::Action::ReleaseChild => {
                     // N is left to become the incumbent on its own. Reap it
@@ -1101,13 +1203,6 @@ impl Run<'_> {
             }
         }
     }
-}
-
-/// Does a process with this pid exist (it may be someone else's now)?
-fn pid_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the pid can be signalled.
-    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn make_socketpair() -> Result<(UnixStream, UnixStream)> {
@@ -1226,4 +1321,212 @@ fn remaining_until(deadline: Instant) -> Duration {
         .checked_duration_since(Instant::now())
         .unwrap_or(MIN_READ_TIMEOUT)
         .max(MIN_READ_TIMEOUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Capabilities;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// An incumbent that answers every connection with a `Hello` carrying the
+    /// pid in `answers`, then drops it.
+    fn fake_incumbent(path: &Path, answers: Arc<AtomicU32>) {
+        let listener = UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = write_frame(
+                    &stream,
+                    PROTO_MAX,
+                    &Message::Hello {
+                        role: Side::Incumbent,
+                        pid: answers.load(Ordering::SeqCst),
+                        build_id: vec![],
+                        proto_min: PROTO_MIN,
+                        proto_max: PROTO_MAX,
+                        capabilities: Capabilities::default(),
+                    },
+                );
+            }
+        });
+    }
+
+    /// A process that runs until it is killed, as the incumbent O the commit
+    /// left parked.
+    fn parked_o() -> (Child, (u32, Option<u64>)) {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let id = (child.id(), process::start_id(child.id()));
+        (child, id)
+    }
+
+    fn supervisor(dir: &Path) -> Supervisor {
+        Supervisor::new(&dir.join("c.sock")).unwrap()
+    }
+
+    /// The commit is a window of `OWNER_PROBE_TIMEOUT` from when `Commit` was
+    /// sent; most of it is already spent.
+    fn nearly_over() -> Instant {
+        Instant::now() - (OWNER_PROBE_TIMEOUT - Duration::from_millis(600))
+    }
+
+    /// The probe reports who answered and whether O had exited by then: N
+    /// answering beside a running O says so, and the same answer after O exited
+    /// says that (what it means is the kernel's).
+    #[test]
+    fn the_probe_reports_whether_o_had_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = supervisor(dir.path());
+        let answers = Arc::new(AtomicU32::new(4242));
+        fake_incumbent(&dir.path().join("c.sock"), answers.clone());
+        let (mut o, o_id) = parked_o();
+        let n = |o_gone| sk::Event::Owner {
+            peer: sk::Peer::N,
+            o_gone,
+        };
+
+        assert_eq!(sup.probe_owner(o_id, 4242, nearly_over()), n(false));
+        o.kill().unwrap();
+        o.wait().unwrap();
+        assert_eq!(sup.probe_owner(o_id, 4242, nearly_over()), n(true));
+        answers.store(777, Ordering::SeqCst);
+        assert_eq!(
+            sup.probe_owner(o_id, 4242, nearly_over()),
+            sk::Event::OwnerForeign { o_gone: true }
+        );
+    }
+
+    /// A zombie is gone: O exited and its parent has not reaped it yet.
+    #[test]
+    fn a_zombie_o_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = supervisor(dir.path());
+        fake_incumbent(&dir.path().join("c.sock"), Arc::new(AtomicU32::new(4242)));
+        let (mut o, o_id) = parked_o();
+        o.kill().unwrap();
+        // Not waited for: a zombie until `o` is dropped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process::is_running(o_id.0, o_id.1) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!process::is_running(o_id.0, o_id.1));
+        assert!(process::pid_alive(o_id.0), "still a zombie, not reaped");
+        assert_eq!(
+            sup.probe_owner(o_id, 4242, nearly_over()),
+            sk::Event::Owner {
+                peer: sk::Peer::N,
+                o_gone: true
+            }
+        );
+        o.wait().unwrap();
+    }
+
+    /// O answering is reported as O's, whether or not it is running.
+    #[test]
+    fn o_answering_is_reported_as_o() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = supervisor(dir.path());
+        let (mut o, o_id) = parked_o();
+        fake_incumbent(&dir.path().join("c.sock"), Arc::new(AtomicU32::new(o_id.0)));
+        assert_eq!(
+            sup.probe_owner(o_id, 4242, nearly_over()),
+            sk::Event::Owner {
+                peer: sk::Peer::O,
+                o_gone: false
+            }
+        );
+        o.kill().unwrap();
+        o.wait().unwrap();
+    }
+
+    /// Nobody answering by the bound is a timeout, measured from `commit_at`.
+    #[test]
+    fn nobody_answering_by_the_bound_is_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = supervisor(dir.path());
+        let (mut o, o_id) = parked_o();
+        let started = Instant::now();
+        assert_eq!(
+            sup.probe_owner(o_id, 4242, nearly_over()),
+            sk::Event::OwnerTimeout
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        o.kill().unwrap();
+        o.wait().unwrap();
+    }
+
+    /// The settle's answer carries whether the journaled incumbent is the one
+    /// that answered and whether it has exited; it is returned at once, for the
+    /// kernel to judge, and the bound is the caller's.
+    #[test]
+    fn the_settle_reports_the_journaled_incumbent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = supervisor(dir.path());
+        let answers = Arc::new(AtomicU32::new(4242));
+        fake_incumbent(&dir.path().join("c.sock"), answers.clone());
+        let (mut o, o_id) = parked_o();
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let probed = |pid, from_incumbent, incumbent_gone| {
+            Some(sk::resume::Event::Probed {
+                pid,
+                from_incumbent,
+                incumbent_gone,
+            })
+        };
+        assert_eq!(
+            sup.settle_incumbent(o_id, soon()),
+            probed(4242, false, false)
+        );
+        answers.store(o_id.0, Ordering::SeqCst);
+        assert_eq!(
+            sup.settle_incumbent(o_id, soon()),
+            probed(o_id.0, true, false)
+        );
+        o.kill().unwrap();
+        o.wait().unwrap();
+        answers.store(4242, Ordering::SeqCst);
+        assert_eq!(
+            sup.settle_incumbent(o_id, soon()),
+            probed(4242, false, true)
+        );
+        // No answer by the deadline.
+        let quiet = tempfile::tempdir().unwrap();
+        let sup = supervisor(quiet.path());
+        assert_eq!(
+            sup.settle_incumbent(o_id, Instant::now() + Duration::from_millis(200)),
+            None
+        );
+    }
+
+    /// A handoff over a journal settles it first, whatever phase it names (the
+    /// journal here names an incumbent that is gone and a successor that never
+    /// existed, and the incumbent that answers is neither): it is gone after,
+    /// though the handoff itself fails at the spawn (no such binary).
+    #[test]
+    fn perform_handoff_settles_a_journal_it_finds() {
+        for phase in [Phase::Committed, Phase::AwaitingReady, Phase::Negotiating] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("state.bin");
+            let sup = supervisor(dir.path()).with_journal(journal.clone());
+            fake_incumbent(&dir.path().join("c.sock"), Arc::new(AtomicU32::new(31337)));
+            StateJournal {
+                handoff_id: HandoffId::new(),
+                phase,
+                incumbent_pid: u32::MAX - 1,
+                successor_pid: Some(u32::MAX - 2),
+                started_at_unix_ms: 0,
+                successor_start: None,
+                incumbent_start: None,
+            }
+            .write_atomic(&journal)
+            .unwrap();
+            let err = sup
+                .perform_handoff(SpawnSpec::new(dir.path().join("no-such-binary")))
+                .unwrap_err();
+            assert!(!matches!(err, Error::Timeout(_)), "{phase:?}: {err}");
+            let after = StateJournal::read(&journal).unwrap();
+            assert!(after.is_none(), "{phase:?}: not settled: {after:?}");
+        }
+    }
 }

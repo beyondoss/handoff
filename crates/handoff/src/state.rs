@@ -33,7 +33,10 @@ pub enum Phase {
     Sealing,
     /// `Begin` sent to N. Waiting for `Ready`.
     AwaitingReady,
-    /// `Commit` sent to O. Cleanup pending (journal clear, child disarm).
+    /// `Commit` sent to O. The commit is unresolved: the journal is cleared
+    /// only once S has seen the process that owns the control socket and O
+    /// gone (or O answering again). A journal left at this phase is settled by
+    /// the next handoff or restart before anything else starts.
     Committed,
     /// `ResumeAfterAbort` sent to O after a post-seal abort.
     ResumingAfterAbort,
@@ -43,6 +46,8 @@ pub enum Phase {
 pub struct StateJournal {
     pub handoff_id: HandoffId,
     pub phase: Phase,
+    /// The incumbent's pid, as it announced it in its `Hello`. (0.1.x wrote
+    /// the supervisor's own pid here.)
     pub incumbent_pid: u32,
     pub successor_pid: Option<u32>,
     /// Unix millis when the handoff was initiated.
@@ -51,9 +56,15 @@ pub struct StateJournal {
     /// restarted supervisor signals that process and not a later one that
     /// reused the pid. `None` where the platform cannot tell.
     pub successor_start: Option<u64>,
+    /// The incumbent's start id, so that a settle waits for that process to be
+    /// gone and not for a later one that reused its pid. `None` where the
+    /// platform cannot tell, and in a journal 0.1.x wrote: the settle then
+    /// goes by the pid alone.
+    pub incumbent_start: Option<u64>,
 }
 
-/// The journal as 0.1.x wrote it, without `successor_start`.
+/// The journal as 0.1.x wrote it, without `successor_start` and
+/// `incumbent_start`.
 #[derive(Deserialize)]
 struct StateJournalV1 {
     handoff_id: HandoffId,
@@ -109,6 +120,7 @@ impl StateJournal {
                         successor_pid: v1.successor_pid,
                         started_at_unix_ms: v1.started_at_unix_ms,
                         successor_start: None,
+                        incumbent_start: None,
                     },
                     Err(_) => return Err(e.into()),
                 },
@@ -156,6 +168,7 @@ mod tests {
             successor_pid: Some(5678),
             started_at_unix_ms: 1_700_000_000_000,
             successor_start: Some(99),
+            incumbent_start: Some(77),
         };
         original.write_atomic(&path).unwrap();
         let loaded = StateJournal::read(&path).unwrap().unwrap();
@@ -163,6 +176,7 @@ mod tests {
         assert_eq!(loaded.incumbent_pid, 1234);
         assert_eq!(loaded.successor_pid, Some(5678));
         assert_eq!(loaded.successor_start, Some(99));
+        assert_eq!(loaded.incumbent_start, Some(77));
         assert_eq!(loaded.handoff_id, original.handoff_id);
         // 0.1.x reads a journal written now: the extra field is ignored.
         let v1: StateJournalV1 =
@@ -197,6 +211,7 @@ mod tests {
         assert_eq!(j.handoff_id, id);
         assert_eq!(j.successor_pid, Some(2));
         assert_eq!(j.successor_start, None);
+        assert_eq!(j.incumbent_start, None);
     }
 
     #[test]
