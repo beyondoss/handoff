@@ -69,11 +69,14 @@ pub enum Wait {
     /// After `SealFailed` was sent: waiting for the resume that follows it.
     SealFailedResume,
     AbortAcquire,
+    /// The flock is back; the control socket is being republished.
+    AbortRebind,
     AbortResume {
         was_sealed: bool,
     },
     CleanupResume(Outcome),
     RecoverAcquire,
+    RecoverRebind,
     RecoverResume,
     /// `serve` has returned.
     Exited,
@@ -128,6 +131,13 @@ pub enum Event {
     ResumeErr(String),
     AcquireOk,
     AcquireErr,
+    /// The recovery wait ended because the control socket path is no longer
+    /// this process's: a successor holds the flock and has bound it.
+    TakenOver,
+    /// The control socket was republished.
+    RebindOk,
+    /// Republishing it failed; carries the error's display text.
+    RebindErr(String),
     /// A `Send` or `SendHeartbeat` action failed.
     SendFailed,
 }
@@ -141,6 +151,9 @@ pub enum ExitKind {
     /// `serve` returns the resume failure. A `resume_after_abort` that failed
     /// is terminal: O's writer state is unknown, so it must not keep serving.
     ResumeFailed,
+    /// `serve` returns `Ok(())`: a successor holds the flock and owns the
+    /// control socket, so this process has nothing left to do.
+    TakenOver,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -156,9 +169,22 @@ pub enum Action {
     /// Call `drainable.resume_after_abort`. Result-yielding: `ResumeOk` or
     /// `ResumeErr`.
     CallResume,
-    /// Acquire the data-dir flock; `retry` waits up to `RESUME_FLOCK_TIMEOUT`
-    /// for a transient holder. Result-yielding: `AcquireOk` or `AcquireErr`.
+    /// Acquire the data-dir flock. Result-yielding: `AcquireOk` or
+    /// `AcquireErr` (the flock is held, or the acquire failed).
+    ///
+    /// With `retry`, a held flock is waited for, as long as it takes: the
+    /// holder is a successor that took it after `SealComplete` and is either
+    /// still initializing (it will own the control socket, or die and free
+    /// the flock) or already the incumbent. The wait ends with `AcquireOk`
+    /// when the flock is free, `TakenOver` when the control socket path is no
+    /// longer this process's (the holder is the incumbent), or `AcquireErr`
+    /// if the acquire itself fails.
     AcquireLock { retry: bool },
+    /// Bind a fresh control socket at the configured path, replacing whatever
+    /// is there, and serve on it from now on. Result-yielding: `RebindOk` or
+    /// `RebindErr`. O does this after a post-seal resume: a successor that
+    /// bound the path and died leaves it pointing at a dead socket.
+    Rebind,
     /// Drop the flock.
     ReleaseLock,
     /// Write a frame. Failure yields `SendFailed`.
@@ -404,10 +430,18 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
 
         (Wait::AbortAcquire, Event::AcquireOk) => {
             s.lock = true;
+            a.push(Action::Rebind);
+            s.wait = Wait::AbortRebind;
+        }
+        (Wait::AbortAcquire, Event::AcquireErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortRebind, Event::RebindOk) => {
             a.push(Action::CallResume);
             s.wait = Wait::AbortResume { was_sealed: true };
         }
-        (Wait::AbortAcquire, Event::AcquireErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortRebind, Event::RebindErr(e)) => {
+            let id = s.session.active;
+            resume_failed(&mut s, &mut a, e, id)
+        }
         (Wait::AbortResume { was_sealed }, Event::ResumeOk) => {
             if was_sealed {
                 s.session.sealed = false;
@@ -427,13 +461,22 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
 
         (Wait::RecoverAcquire, Event::AcquireOk) => {
             s.lock = true;
-            a.push(Action::CallResume);
-            s.wait = Wait::RecoverResume;
+            a.push(Action::Rebind);
+            s.wait = Wait::RecoverRebind;
         }
         (Wait::RecoverAcquire, Event::AcquireErr) => {
             a.push(Action::Exit(ExitKind::LockLost));
             s.wait = Wait::Exited;
         }
+        (Wait::RecoverAcquire, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::TakenOver));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverRebind, Event::RebindOk) => {
+            a.push(Action::CallResume);
+            s.wait = Wait::RecoverResume;
+        }
+        (Wait::RecoverRebind, Event::RebindErr(e)) => resume_failed(&mut s, &mut a, e, None),
         (Wait::RecoverResume, Event::ResumeOk) => {
             a.push(Action::NextSession);
             s.wait = Wait::Idle;

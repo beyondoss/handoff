@@ -19,6 +19,16 @@ fn handshaken() -> (
     HandoffId,
     thread::JoinHandle<handoff::Result<handoff::BegunSuccessor>>,
 ) {
+    handshaken_at(handoff::protocol::PROTO_MAX)
+}
+
+fn handshaken_at(
+    proto: u16,
+) -> (
+    std::os::unix::net::UnixStream,
+    HandoffId,
+    thread::JoinHandle<handoff::Result<handoff::BegunSuccessor>>,
+) {
     let rig = successor_rig();
     let mut sup = rig.supervisor;
     let n = thread::spawn(move || {
@@ -31,9 +41,9 @@ fn handshaken() -> (
     let id = HandoffId::new();
     write_message(
         &mut sup,
-        handoff::protocol::PROTO_MAX,
+        proto,
         &Message::HelloAck {
-            proto_version_chosen: handoff::protocol::PROTO_MAX,
+            proto_version_chosen: proto,
             handoff_id: id,
         },
     )
@@ -41,6 +51,37 @@ fn handshaken() -> (
     (sup, id, n)
 }
 
+/// A successor that has received `Begin`, and its supervisor end.
+fn begun(
+    proto: u16,
+) -> (
+    std::os::unix::net::UnixStream,
+    HandoffId,
+    handoff::BegunSuccessor,
+) {
+    let (mut sup, id, n) = handshaken_at(proto);
+    write_message(&mut sup, proto, &Message::Begin { handoff_id: id }).unwrap();
+    (sup, id, n.join().unwrap().expect("Begin"))
+}
+
+fn ready_snapshot() -> handoff::ReadinessSnapshot {
+    handoff::ReadinessSnapshot {
+        listening_on: vec![],
+        healthz_ok: true,
+        advertised_revision_per_shard: vec![],
+    }
+}
+
+/// S vanished before N could announce: the `Ready` write fails. S can no
+/// longer abort and N holds the flock, so N is the incumbent: the failed write
+/// is not a failure of N (it used to exit, and O had already given up).
+#[test]
+fn supervisor_gone_before_ready_makes_the_successor_the_incumbent() {
+    let (sup, _id, n) = begun(handoff::protocol::PROTO_MAX);
+    drop(sup);
+    n.announce_ready(ready_snapshot())
+        .expect("a failed Ready write is not a failure of N");
+}
 /// P7: an `Abort` for another handoff must not abort N. The other frames N
 /// reads before `Begin` are fenced by id; `Abort` was the one that was not.
 #[test]

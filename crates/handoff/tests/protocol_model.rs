@@ -73,8 +73,8 @@ use uuid::Uuid;
 
 const MAX_PROCS: usize = 3; // P0 = original incumbent, P1/P2 = successors of handoff 1/2
 
-/// Every link speaks the newest protocol version. The older one is covered by
-/// the kernels' unit tests and the integration tests with a version-1 peer.
+/// The newest protocol version. Links speak `Proto::proto`, which is this
+/// except in the version-1 configuration (a 0.1.x peer on every link).
 const PV: u16 = handoff::protocol::PROTO_MAX;
 
 fn hid(n: u8) -> HandoffId {
@@ -240,28 +240,52 @@ enum Stale {
 enum Act {
     SStart,
     SConnectOk,
-    SConnectFail { ghost: bool },
+    SConnectFail {
+        ghost: bool,
+    },
     SSpawnOk,
     SSpawnFail,
     SHelloOk,
     SHelloFail,
     SCheckChild,
-    SExec { fail: bool, what: String },
+    SCheckPeer,
+    SExec {
+        fail: bool,
+        what: String,
+    },
     SRecv,
     SEof,
-    STimeout { wall: bool },
+    STimeout {
+        wall: bool,
+    },
     SRestart,
-    SResume { fail: bool },
+    SResume {
+        fail: bool,
+    },
     OAcceptGhost(usize),
     ORecv(usize),
     OEof(usize),
-    OExec { p: usize, fail: bool, what: String },
-    OHook { p: usize, ok: bool },
+    OExec {
+        p: usize,
+        fail: bool,
+        what: String,
+    },
+    OHook {
+        p: usize,
+        ok: bool,
+    },
     OAcqOk(usize),
     OAcqErr(usize),
+    /// The recovery wait ends: a successor owns the control socket.
+    OTakenOver(usize),
+    ORebind(usize),
     NRecv(usize),
     NEof(usize),
-    NExec { p: usize, fail: bool, what: String },
+    NExec {
+        p: usize,
+        fail: bool,
+        what: String,
+    },
     NAcquire(usize),
     NAnnounce(usize),
     NBind(usize),
@@ -288,6 +312,8 @@ struct Proto {
     slow_restart: bool,
     /// Only inject this stale frame kind (all when `None`).
     only_stale: Option<&'static str>,
+    /// The protocol version every link negotiated.
+    proto: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +548,7 @@ impl Proto {
                         out.push(Act::SSpawnOk);
                     }
                     sk::Action::CheckChild => out.push(Act::SCheckChild),
+                    sk::Action::CheckPeer(_) => out.push(Act::SCheckPeer),
                     sk::Action::HelloN => {
                         if w.ps[w.n_idx].alive {
                             out.push(Act::SHelloOk);
@@ -600,13 +627,18 @@ impl Proto {
                         ik::Action::CallDrain { .. }
                         | ik::Action::CallSeal
                         | ik::Action::CallResume => out.push(Act::OHook { p, ok: true }),
-                        ik::Action::AcquireLock { .. } => {
+                        ik::Action::AcquireLock { retry } => {
                             if w.flock.is_none() {
                                 out.push(Act::OAcqOk(p));
-                            } else if matches!(head, ik::Action::AcquireLock { retry: false }) {
+                            } else if !retry {
                                 out.push(Act::OAcqErr(p));
+                            } else if w.sock_owner != p {
+                                // The recovery wait: the holder owns the
+                                // control socket. Otherwise O keeps waiting.
+                                out.push(Act::OTakenOver(p));
                             }
                         }
+                        ik::Action::Rebind => out.push(Act::ORebind(p)),
                         other => {
                             out.push(Act::OExec {
                                 p,
@@ -697,17 +729,6 @@ impl Proto {
                 _ => {}
             }
         }
-        for p in 0..MAX_PROCS {
-            if w.ps[p].alive
-                && matches!(
-                    w.ps[p].iq.first(),
-                    Some(ik::Action::AcquireLock { retry: true })
-                )
-                && w.flock.is_some()
-            {
-                out.push(Act::OAcqErr(p));
-            }
-        }
     }
 }
 
@@ -792,6 +813,8 @@ impl Model for Proto {
                         | Act::OHook { .. }
                         | Act::OAcqOk(_)
                         | Act::OAcqErr(_)
+                        | Act::OTakenOver(_)
+                        | Act::ORebind(_)
                         | Act::NRecv(_)
                         | Act::NEof(_)
                         | Act::NExec { .. }
@@ -898,8 +921,8 @@ impl Model for Proto {
                 let o = w.sock_owner;
                 w.ochan = Some(Chan::new());
                 w.o_idx = o;
-                o_feed(&mut w, o, ik::Event::Connected { proto: PV });
-                s_feed(&mut w, sk::Event::Done { proto: PV });
+                o_feed(&mut w, o, ik::Event::Connected { proto: self.proto });
+                s_feed(&mut w, sk::Event::Done { proto: self.proto });
             }
             Act::SConnectFail { ghost } => {
                 w.s.q.remove(0);
@@ -941,17 +964,32 @@ impl Model for Proto {
                     &mut w,
                     n,
                     nk::Event::Frame(Message::HelloAck {
-                        proto_version_chosen: PV,
+                        proto_version_chosen: self.proto,
                         handoff_id: id,
                     }),
                 );
                 n_feed(&mut w, n, nk::Event::WaitForBegin);
                 w.s.facts |= F_HELLO_N;
-                s_feed(&mut w, sk::Event::Done { proto: PV });
+                s_feed(&mut w, sk::Event::Done { proto: self.proto });
             }
             Act::SHelloFail => {
                 w.s.q.remove(0);
                 s_feed(&mut w, sk::Event::StepFailed);
+            }
+            Act::SCheckPeer => {
+                let head = w.s.q.remove(0);
+                let sk::Action::CheckPeer(peer) = head else {
+                    unreachable!()
+                };
+                let alive = matches!(chan_of(&mut w, peer), Some(c) if c.p_open);
+                s_feed(
+                    &mut w,
+                    if alive {
+                        sk::Event::PeerAlive
+                    } else {
+                        sk::Event::PeerGone
+                    },
+                );
             }
             Act::SCheckChild => {
                 w.s.q.remove(0);
@@ -1143,6 +1181,15 @@ impl Model for Proto {
                 w.ps[p].iq.remove(0);
                 o_feed(&mut w, p, ik::Event::AcquireErr);
             }
+            Act::OTakenOver(p) => {
+                w.ps[p].iq.remove(0);
+                o_feed(&mut w, p, ik::Event::TakenOver);
+            }
+            Act::ORebind(p) => {
+                w.ps[p].iq.remove(0);
+                w.sock_owner = p;
+                o_feed(&mut w, p, ik::Event::RebindOk);
+            }
             Act::NRecv(p) => {
                 w.ps[p].nq.remove(0);
                 let m = w.nchan.as_mut().expect("chan").s2p.remove(0);
@@ -1173,7 +1220,7 @@ impl Model for Proto {
                             }
                         }
                     }
-                    nk::Action::Announced => w.ps[p].announced = true,
+                    nk::Action::Announced { .. } => w.ps[p].announced = true,
                     nk::Action::Handshook | nk::Action::Begun | nk::Action::Crash(_) => {}
                     nk::Action::Fail(_) => kill(&mut w, p),
                     nk::Action::ReadFrame => unreachable!(),
@@ -1213,7 +1260,17 @@ impl Model for Proto {
                             } else {
                                 Victim::Exact
                             }
-                        } else if p == w.o_idx && w.s.facts & F_SEAL_COMPLETE != 0 {
+                        } else if p == w.o_idx
+                            && w.s.facts & F_SEAL_COMPLETE != 0
+                            && w.ps[w.n_idx].alive
+                            && !w.s.k.as_ref().is_some_and(|k| {
+                                matches!(k.wait, sk::Wait::AbortTail | sk::Wait::ReadResumed(_))
+                            })
+                        {
+                            // S has the seal, N is alive and S has not
+                            // decided to roll back: N is to take over. Once
+                            // N is gone or S decided to abort (it kills N),
+                            // O is the owner again.
                             Victim::Exact
                         } else {
                             Victim::AtMostOne
@@ -1456,6 +1513,8 @@ impl Proto {
             }
             // N exited on its own and was reaped: nothing is killed.
             sk::Action::ForgetChild => {}
+            // O is gone; N runs on alone.
+            sk::Action::ReleaseChild => {}
             sk::Action::Return(done) => {
                 w.s.outcome = Some(done);
                 w.s.k = None;
@@ -1466,6 +1525,7 @@ impl Proto {
             | sk::Action::SpawnN
             | sk::Action::HelloN
             | sk::Action::CheckChild
+            | sk::Action::CheckPeer(_)
             | sk::Action::Read { .. }
             | sk::Action::ReadMore => unreachable!("result-yielding action executed as SExec"),
         }
@@ -1527,6 +1587,7 @@ impl Proto {
             | ik::Action::CallDrain { .. }
             | ik::Action::CallSeal
             | ik::Action::CallResume
+            | ik::Action::Rebind
             | ik::Action::AcquireLock { .. } => {
                 unreachable!("result-yielding action executed as OExec")
             }
@@ -1622,24 +1683,33 @@ fn main_cfg() -> Proto {
         prompt_n: false,
         slow_restart: false,
         only_stale: None,
+        proto: PV,
     }
 }
 
-// Known counterexamples, recorded so that a fix flips a test (see
-// ARCHITECTURE.md, "Correctness Invariants"). A property named here is red on
-// purpose and stays as written.
-const KNOWN_MAIN: &[&str] = &[
-    // O's recovery waits 2s for a flock that a slow N holds, then exits; N's
-    // Ready write then fails (S is gone) and N exits too.
-    "L1 single-crash-converges",
-    // N wrote Ready and rebound the control socket, S timed out before
-    // reading it and killed N: O serves behind a dead N's socket.
-    "L2b abort-restores-control-socket",
-];
+// Known counterexamples, recorded in the `expect_red` lists so that a fix flips
+// a test (see ARCHITECTURE.md, "Correctness Invariants"). A property named
+// there is red on purpose and stays as written. None are recorded today.
+
+/// The same bound with a version-1 peer on every link (what a 0.1.x fleet
+/// speaks): no acks, no `Commit` to N, N takes over right after `Ready`. The
+/// kernels run unchanged, so this is the new code's old-peer path.
+#[test]
+fn model_one_handoff_version_one_links() {
+    check(
+        "v1-links",
+        Proto {
+            proto: 1,
+            ..main_cfg()
+        },
+        &[],
+        &["reach: aborted, S reports O's failed resume"],
+    );
+}
 
 #[test]
 fn model_one_handoff_two_crashes() {
-    check("main", main_cfg(), KNOWN_MAIN, &[]);
+    check("main", main_cfg(), &[], &[]);
 }
 
 /// The same bound with the consumer's `resume_after_abort` unable to fail:
@@ -1652,7 +1722,7 @@ fn model_one_handoff_resume_hook_infallible() {
             resume_err: false,
             ..main_cfg()
         },
-        KNOWN_MAIN,
+        &[],
         &[
             "reach: aborted, O's resume hook failed",
             "reach: aborted, S reports O's failed resume",
@@ -1698,12 +1768,7 @@ fn model_stale_ids() {
         "reach: S crashed, N took over",
         "reach: O gave up its flock re-acquire",
     ];
-    check(
-        "stale-ids",
-        base.clone(),
-        &["L2b abort-restores-control-socket"],
-        unreached,
-    );
+    check("stale-ids", base.clone(), &[], unreached);
     // Which frame kinds break P7 (none: every id-carrying frame is fenced).
     for kind in [
         "SealRequest",
@@ -1818,6 +1883,13 @@ fn probe_configs() {
         ..infallible.clone()
     };
     probe("main", main_cfg());
+    probe(
+        "v1-links",
+        Proto {
+            proto: 1,
+            ..main_cfg()
+        },
+    );
     probe("infallible", infallible.clone());
     probe("fair", fair.clone());
     for kind in [

@@ -83,6 +83,12 @@ pub enum Action {
     CheckChild,
     /// N has exited and been reaped: drop it. Nothing to kill.
     ForgetChild,
+    /// Is `peer`'s connection still open? Result-yielding: `PeerAlive` or
+    /// `PeerGone`.
+    CheckPeer(Peer),
+    /// Let N run on unsupervised: it is left to become the incumbent by
+    /// itself. Used only when O is gone, so killing N would leave nothing.
+    ReleaseChild,
     /// Hand N to the caller; it is now the new incumbent.
     DisarmChild,
     Crash(&'static str),
@@ -106,6 +112,9 @@ pub enum Event {
     ChildAlive,
     /// `CheckChild`: N has exited.
     ChildDead,
+    /// `CheckPeer`: the peer's connection is open / closed.
+    PeerAlive,
+    PeerGone,
     ReadFailed(String),
     /// A read gave up: the wall-clock budget elapsed, or the peer was silent
     /// past the liveness bound (`wall_clock == false`).
@@ -126,6 +135,8 @@ pub enum Wait {
     ReadReady,
     /// `Ready` arrived; N is checked before it is committed.
     CheckReady,
+    /// The `Ready` wait timed out; O is checked before N is aborted.
+    CheckOAfterTimeout,
     /// The abort tail on a link without acks: `ResumeAfterAbort` to O,
     /// journal, clear.
     AbortTail,
@@ -141,9 +152,8 @@ pub struct State {
     pub id: HandoffId,
     /// N is spawned and the guard has not yet been killed or disarmed.
     pub child_armed: bool,
-    /// The protocol version negotiated with O and with N.
+    /// The protocol version negotiated with O.
     pub o_proto: ProtoVersion,
-    pub n_proto: ProtoVersion,
 }
 
 pub fn start(id: HandoffId) -> (State, Vec<Action>) {
@@ -153,7 +163,6 @@ pub fn start(id: HandoffId) -> (State, Vec<Action>) {
             id,
             child_armed: false,
             o_proto: 0,
-            n_proto: 0,
         },
         vec![Action::ConnectO],
     )
@@ -266,8 +275,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         (Wait::Connect | Wait::Spawn | Wait::HelloN, Event::StepFailed) => {
             die(&mut s, &mut a, Failure::Io)
         }
-        (Wait::HelloN, Event::Done { proto }) => {
-            s.n_proto = proto;
+        (Wait::HelloN, Event::Done { .. }) => {
             a.push(Action::Crash(points::S_AFTER_N_HELLO));
             a.push(Action::Journal(Phase::Negotiating));
             a.push(Action::SendPrepare);
@@ -385,12 +393,23 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         (Wait::ReadReady, Event::ReadFailed(e) | Event::SendFailed(e)) => {
             abort_after_begin(&mut s, &mut a, format!("ready read failed: {e}"));
         }
+        // Aborting rolls back to O. If O is gone there is nothing to roll
+        // back to, and killing N would leave nothing serving: N is the only
+        // process that can still become the incumbent, so it is left alone.
         (Wait::ReadReady, Event::Timeout { .. }) => {
-            abort_after_begin(
-                &mut s,
-                &mut a,
-                "ready phase timed out waiting for Ready".to_string(),
-            );
+            a.push(Action::CheckPeer(Peer::O));
+            s.wait = Wait::CheckOAfterTimeout;
+        }
+        (Wait::CheckOAfterTimeout, Event::PeerAlive) => abort_after_begin(
+            &mut s,
+            &mut a,
+            "ready phase timed out waiting for Ready".to_string(),
+        ),
+        (Wait::CheckOAfterTimeout, Event::PeerGone) => {
+            a.push(Action::ReleaseChild);
+            s.child_armed = false;
+            a.push(Action::Return(Done::Err(Failure::Timeout("Ready"))));
+            s.wait = Wait::Finished;
         }
 
         (Wait::AbortTail, Event::SendFailed(_) | Event::JournalFailed) => {
@@ -514,15 +533,21 @@ mod tests {
             id: HandoffId::new(),
             child_armed: true,
             o_proto,
-            n_proto: PROTO_ACKS,
         }
+    }
+
+    /// A `Ready` timeout with O still connected: abort.
+    fn timed_out(o_proto: ProtoVersion) -> (State, Vec<Action>) {
+        let (s, a) = step(awaiting_ready(o_proto), Event::Timeout { wall_clock: true });
+        assert_eq!(a, vec![Action::CheckPeer(Peer::O)]);
+        step(s, Event::PeerAlive)
     }
 
     /// 0.1.x never answers `ResumeAfterAbort`: on a version-1 link the abort
     /// ends at once, exactly as it did before the answer existed.
     #[test]
     fn abort_on_a_version_one_link_does_not_wait_for_an_ack() {
-        let (s, a) = step(awaiting_ready(1), Event::Timeout { wall_clock: true });
+        let (s, a) = timed_out(1);
         assert_eq!(s.wait, Wait::AbortTail);
         assert!(
             a.iter()
@@ -533,7 +558,7 @@ mod tests {
 
     #[test]
     fn abort_on_a_version_two_link_waits_for_the_answer() {
-        let (s, a) = step(awaiting_ready(2), Event::Timeout { wall_clock: true });
+        let (s, a) = timed_out(2);
         assert!(matches!(s.wait, Wait::ReadResumed(_)));
         assert!(!a.iter().any(|x| matches!(x, Action::Return(_))));
         assert!(matches!(
@@ -557,5 +582,17 @@ mod tests {
             a.iter()
                 .any(|x| matches!(x, Action::Return(Done::Aborted(_))))
         );
+    }
+
+    /// With O gone an abort restores nothing, and killing N would leave
+    /// nothing serving: N is released to take over by itself.
+    #[test]
+    fn a_ready_timeout_with_o_gone_leaves_n_running() {
+        let (s, _) = step(awaiting_ready(2), Event::Timeout { wall_clock: false });
+        let (s, a) = step(s, Event::PeerGone);
+        assert_eq!(s.wait, Wait::Finished);
+        assert!(a.contains(&Action::ReleaseChild));
+        assert!(!a.contains(&Action::KillChild));
+        assert!(!s.child_armed);
     }
 }

@@ -803,6 +803,26 @@ impl Run<'_> {
                         sk::Event::ChildAlive
                     })
                 }
+                sk::Action::CheckPeer(peer) => {
+                    let gone = peer_gone(&self.link(peer).stream);
+                    Some(if gone {
+                        sk::Event::PeerGone
+                    } else {
+                        sk::Event::PeerAlive
+                    })
+                }
+                sk::Action::ReleaseChild => {
+                    // N is left to become the incumbent on its own. Reap it
+                    // whenever it exits so it never lingers as a zombie of
+                    // this long-lived supervisor.
+                    if let Some(guard) = self.guard.take() {
+                        let mut child = guard.disarm();
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    None
+                }
                 sk::Action::ForgetChild => {
                     // Already exited and reaped by `has_exited`.
                     drop(self.guard.take());
@@ -947,6 +967,27 @@ fn arm_recv_timeout(stream: &UnixStream, recv_timeout: Duration) -> Result<()> {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) && !read_would_block(stream) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Has the peer closed its end? A non-blocking peek: EOF or a hard error is
+/// gone, anything else (buffered data, nothing yet) is alive.
+fn peer_gone(stream: &UnixStream) -> bool {
+    let mut byte = [0u8; 1];
+    // SAFETY: as in `read_would_block`.
+    let ret = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            byte.as_mut_ptr() as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    ret == 0
+        || (ret < 0
+            && !matches!(
+                std::io::Error::last_os_error().kind(),
+                ErrorKind::WouldBlock | ErrorKind::Interrupted
+            ))
 }
 
 /// Non-blocking peek: `true` only if a read right now would block (socket open,

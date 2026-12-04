@@ -143,6 +143,7 @@ impl Fixture {
             resume_fails: false,
             seal_delay_ms: 0,
             drain_delay_ms: 0,
+            stall: None,
         }
     }
 
@@ -270,6 +271,7 @@ pub struct PrimitiveBuilder<'a> {
     resume_fails: bool,
     seal_delay_ms: u64,
     drain_delay_ms: u64,
+    stall: Option<(&'static str, Duration)>,
 }
 
 impl PrimitiveBuilder<'_> {
@@ -284,6 +286,13 @@ impl PrimitiveBuilder<'_> {
     /// next request. Resets after firing once.
     pub fn seal_fails_once(mut self) -> Self {
         self.seal_fails = true;
+        self
+    }
+
+    /// Hold the primitive at the named point for `delay` (it does not
+    /// crash): lets another process act first, deterministically.
+    pub fn stall_at(mut self, point: &'static str, delay: Duration) -> Self {
+        self.stall = Some((point, delay));
         self
     }
 
@@ -334,6 +343,10 @@ impl PrimitiveBuilder<'_> {
             .stdin(Stdio::null())
             .stdout(open_log(&log_path))
             .stderr(open_log(&log_path));
+        if let Some((point, delay)) = self.stall {
+            cmd.env("HANDOFF_STALL_AT", point)
+                .env("HANDOFF_STALL_MS", delay.as_millis().to_string());
+        }
 
         let child = cmd.spawn().expect("spawn test primitive");
         let pid = child.id();

@@ -57,9 +57,15 @@ fn disconnect_after_seal_triggers_resume() {
     // "Supervisor crash" — just drop the socket.
     drop(stream);
 
-    // The serve loop should detect the disconnect, re-acquire the flock, and
-    // call resume_after_abort. We then verify by opening a fresh session and
-    // running a successful handoff against it.
+    // The serve loop should detect the disconnect, re-acquire the flock,
+    // republish its control socket and call resume_after_abort. A connection
+    // made before that is dropped with the old socket, so wait for the resume
+    // first. We then verify by opening a fresh session and running a
+    // successful handoff against it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.lock().unwrap().resumed == 0 && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut stream = connect_with_retry(&sock_path);
     let (_v, _hello) = read_message(&mut stream).unwrap();
     let new_id = HandoffId::new();

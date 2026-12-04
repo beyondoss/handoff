@@ -234,7 +234,7 @@ fn drive(control: &mut UnixStream, kernel: &mut nk::State, event: nk::Event) -> 
                 crash_here!(point);
                 None
             }
-            done @ (nk::Action::Handshook | nk::Action::Begun | nk::Action::Announced) => {
+            done @ (nk::Action::Handshook | nk::Action::Begun | nk::Action::Announced { .. }) => {
                 return Ok(done);
             }
             nk::Action::Fail(f) => {
@@ -486,14 +486,18 @@ impl BegunSuccessor {
     /// Send `Ready`. Consumes self because once the supervisor knows we're
     /// ready, the main serving loop takes over and this object's job is done.
     ///
-    /// # Caveat: don't bind the control socket immediately after this
+    /// If the write fails because the supervisor is gone, this still returns
+    /// `Ok`: a supervisor that is gone cannot abort, and this process holds the
+    /// flock, so it is the incumbent (the prior incumbent, waiting for the
+    /// flock, sees the control socket change hands and exits).
+    ///
+    /// # Caveat: the control socket is still the prior incumbent's
     ///
     /// After `Ready` is sent there is a brief window during which the
-    /// supervisor still has to deliver `Commit` to the prior incumbent and
-    /// that incumbent still has to exit. During that window the prior
-    /// incumbent is the authoritative owner of the control-socket path;
-    /// rebinding from the successor here would unlink its path-binding and
-    /// break the abort path if the successor then crashes.
+    /// supervisor still has to deliver `Commit` to the prior incumbent. If it
+    /// aborts instead it kills this process and the prior incumbent
+    /// republishes its own control socket, so binding here is safe, but a
+    /// retry that arrives in that window finds a dead socket.
     ///
     /// Prefer [`announce_and_bind`](Self::announce_and_bind) — it combines
     /// `Ready` + bind into one call and is the only path that orders them
@@ -501,11 +505,19 @@ impl BegunSuccessor {
     /// when you genuinely need to delay binding (e.g. for additional
     /// post-`Ready` setup that does not require the control socket).
     pub fn announce_ready(mut self, snapshot: ReadinessSnapshot) -> Result<()> {
-        drive(
+        let handoff_id = negotiated(&self.kernel).0;
+        if let nk::Action::Announced {
+            supervisor_gone: true,
+        } = drive(
             &mut self.control,
             &mut self.kernel,
             nk::Event::Announce(snapshot),
-        )?;
+        )? {
+            tracing::warn!(
+                %handoff_id,
+                "supervisor gone before it committed; this process holds the flock and takes over"
+            );
+        }
         Ok(())
     }
 

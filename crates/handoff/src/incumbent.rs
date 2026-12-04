@@ -32,14 +32,9 @@ use crate::protocol::{
 use crate::sock;
 use crate::util::now_unix_ms;
 
-/// How long the session-error recovery path will wait for the data-dir
-/// flock to become acquirable. Covers the brief race where a successor
-/// took the flock after `SealComplete`, then could not complete the
-/// handshake (e.g. the supervisor died after sending `Begin`), and is now
-/// exiting — kernel-releasing the flock in the process. A few seconds is
-/// far longer than that exit takes; if it's still held after this, the
-/// holder is a legitimately-installed new incumbent and we should exit.
-const RESUME_FLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the recovery wait polls for the data-dir flock (and for a
+/// successor that has taken over the control socket).
+const RECOVER_POLL: Duration = Duration::from_millis(25);
 
 /// Cadence of heartbeats emitted while the incumbent is blocked in a
 /// long-running consumer hook (`drain` or `seal`). With the supervisor's
@@ -69,6 +64,21 @@ pub struct Incumbent {
     lock: Option<DataDirLock>,
     data_dir: PathBuf,
     build_id: Vec<u8>,
+    /// Where the control socket is published, and which file is ours. A
+    /// successor that takes over replaces the file, so a different identity at
+    /// the path means someone else is the incumbent.
+    socket_path: PathBuf,
+    socket_id: Option<FileId>,
+}
+
+/// `(device, inode)` of a file: enough to tell whether a path still names the
+/// file we created.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
 }
 
 /// Run `work` on the current thread while a background thread emits
@@ -146,7 +156,7 @@ where
 /// Bind the control socket, taking over the path from any prior binding.
 /// Shared by `Incumbent::bind_cold_start` (no prior incumbent to displace)
 /// and `Incumbent::bind_after_ready` (called from a successor immediately
-/// after `Ready` so the prior incumbent is committed and exiting). The
+/// after `Ready`). The
 /// preconditions are caller-enforced; this routine assumes displacing
 /// whatever holds the path is safe at the call site.
 fn bind_replacing(socket_path: &Path, lock: DataDirLock) -> Result<Incumbent> {
@@ -162,25 +172,9 @@ fn bind_replacing(socket_path: &Path, lock: DataDirLock) -> Result<Incumbent> {
         lock: Some(lock),
         data_dir,
         build_id: Vec::new(),
+        socket_path: socket_path.to_path_buf(),
+        socket_id: file_id(socket_path),
     })
-}
-
-/// Acquire the data-dir flock, retrying briefly on `LockHeld` so a
-/// transiently-held lock (a dying successor) does not surface as a fatal
-/// error in the session-error recovery path. Any other error is returned
-/// immediately — only `LockHeld` triggers a retry.
-fn acquire_with_short_retry(data_dir: &Path, timeout: Duration) -> Result<DataDirLock> {
-    const RETRY_INTERVAL: Duration = Duration::from_millis(25);
-    let deadline = Instant::now() + timeout;
-    loop {
-        match DataDirLock::acquire(data_dir) {
-            Ok(lock) => return Ok(lock),
-            Err(Error::LockHeld { .. }) if Instant::now() < deadline => {
-                std::thread::sleep(RETRY_INTERVAL);
-            }
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// How the accept loop should react to an `accept(2)` failure.
@@ -244,9 +238,9 @@ impl Incumbent {
 
     /// Successor-side bind, called by [`crate::BegunSuccessor::announce_and_bind`]
     /// immediately after `Ready` has been sent. The supervisor has by then
-    /// disarmed its `ChildGuard` and committed `O`, so unlinking the prior
-    /// incumbent's path binding is safe — the prior incumbent is exiting
-    /// and will not re-bind.
+    /// read `Ready` and is committing `O`. Unlinking the prior incumbent's
+    /// path binding is safe: if the supervisor aborts instead, the prior
+    /// incumbent republishes its own control socket after it resumes.
     ///
     /// Shares its implementation with [`Self::bind_cold_start`]; the
     /// separate entry point exists so callers see a name that reflects the
@@ -260,6 +254,35 @@ impl Incumbent {
     pub fn with_build_id(mut self, build_id: Vec<u8>) -> Self {
         self.build_id = build_id;
         self
+    }
+
+    /// Does the control socket path name a file other than the one this
+    /// process created? A successor's bind replaces it, so yes means a
+    /// successor has taken over. A path that cannot be read counts as ours.
+    fn superseded(&self) -> bool {
+        match (self.socket_id, file_id(&self.socket_path)) {
+            (Some(ours), Some(now)) => ours != now,
+            _ => false,
+        }
+    }
+
+    /// The recovery wait after losing S while sealed (see
+    /// [`ik::Action::AcquireLock`]): take the flock when it is free, stop when
+    /// a successor owns the control socket.
+    fn recover_acquire(&mut self) -> std::result::Result<ik::Event, Error> {
+        loop {
+            match DataDirLock::acquire(&self.data_dir) {
+                Ok(lock) => {
+                    self.lock = Some(lock);
+                    return Ok(ik::Event::AcquireOk);
+                }
+                Err(Error::LockHeld { .. }) if self.superseded() => {
+                    return Ok(ik::Event::TakenOver);
+                }
+                Err(Error::LockHeld { .. }) => thread::sleep(RECOVER_POLL),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn serve<D: Drainable + 'static>(mut self, drainable: D) -> Result<()> {
@@ -308,6 +331,10 @@ impl Incumbent {
                 Driven::Next => continue,
                 Driven::Committed => {
                     tracing::info!("handoff committed; incumbent exiting serve loop");
+                    return Ok(());
+                }
+                Driven::TakenOver => {
+                    tracing::info!("a successor owns the control socket; incumbent exiting");
                     return Ok(());
                 }
                 Driven::LockLost(e) => return Err(e),
@@ -477,21 +504,34 @@ impl Incumbent {
                 }
                 ik::Action::AcquireLock { retry } => {
                     let acquired = if retry {
-                        acquire_with_short_retry(&self.data_dir, RESUME_FLOCK_TIMEOUT)
+                        self.recover_acquire()
                     } else {
-                        DataDirLock::acquire(&self.data_dir)
+                        DataDirLock::acquire(&self.data_dir).map(|lock| {
+                            self.lock = Some(lock);
+                            ik::Event::AcquireOk
+                        })
                     };
                     match acquired {
-                        Ok(lock) => {
-                            self.lock = Some(lock);
-                            Some(ik::Event::AcquireOk)
-                        }
+                        Ok(event) => Some(event),
                         Err(e) => {
                             last_err = Some(e);
                             Some(ik::Event::AcquireErr)
                         }
                     }
                 }
+                ik::Action::Rebind => match sock::bind_socket(&self.socket_path) {
+                    Ok(listener) => {
+                        self.listener = listener;
+                        self.socket_id = file_id(&self.socket_path);
+                        Some(ik::Event::RebindOk)
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "could not republish the control socket");
+                        let text = e.to_string();
+                        last_err = Some(e);
+                        Some(ik::Event::RebindErr(text))
+                    }
+                },
                 ik::Action::ReleaseLock => {
                     // N acquires it next; we keep serving reads until Commit.
                     self.lock.take();
@@ -554,6 +594,7 @@ impl Incumbent {
                 }
                 ik::Action::NextSession => return Driven::Next,
                 ik::Action::Exit(ik::ExitKind::Committed) => return Driven::Committed,
+                ik::Action::Exit(ik::ExitKind::TakenOver) => return Driven::TakenOver,
                 ik::Action::Exit(ik::ExitKind::ResumeFailed) => {
                     let e = last_err
                         .take()
@@ -595,6 +636,8 @@ struct Session {
 enum Driven {
     Next,
     Committed,
+    /// A successor took over after the supervisor was lost.
+    TakenOver,
     LockLost(Error),
     /// `resume_after_abort` failed: `serve` fails closed.
     ResumeFailed(Error),

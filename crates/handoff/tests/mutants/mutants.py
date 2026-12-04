@@ -11,13 +11,11 @@ mutant("M2", ["P2"], "incumbent.rs", """            s.session.drained = true;
             s.lock = false;
             a.push(Action::Send(Message::Drained {""")
 
-mutant("M4", ["P4"], "supervisor.rs", """        (Wait::ReadReady, Event::Timeout { .. }) => {
-            abort_after_begin(
-                &mut s,
-                &mut a,
-                "ready phase timed out waiting for Ready".to_string(),
-            );
-        }""", """        (Wait::ReadReady, Event::Timeout { .. }) => commit(&mut s, &mut a),""")
+mutant("M4", ["P4"], "supervisor.rs", """        (Wait::CheckOAfterTimeout, Event::PeerAlive) => abort_after_begin(
+            &mut s,
+            &mut a,
+            "ready phase timed out waiting for Ready".to_string(),
+        ),""", """        (Wait::CheckOAfterTimeout, Event::PeerAlive) => commit(&mut s, &mut a),""")
 
 mutant("M5", ["P5"], "supervisor.rs", """    a.push(Action::DisarmChild);
     s.child_armed = false;""", """    a.push(Action::DisarmChild);
@@ -53,16 +51,24 @@ mutant("M11", ["L1"], "incumbent.rs", """            if s.session.sealed {
                 fail(
                     &mut s,""")
 
+mutant("M11b", ["L1"], "successor.rs", """        (Wait::Begun { .. } | Wait::Announced, Event::SendFailed) => {""", """        (Wait::Begun { .. } | Wait::Announced, Event::SendFailed) if false => {""")
+
+mutant("M11c", ["L1"], "supervisor.rs", """            a.push(Action::ReleaseChild);""", """            a.push(Action::KillChild);""")
+
 mutant("M12", ["L2", "P10"], "supervisor.rs", """    abort_n(a, s.id, &reason);
     a.push(Action::KillChild);
-    s.child_armed = false;
-    a.push(Action::Send(
-        Peer::O,""", """    abort_n(a, s.id, &reason);
-    s.child_armed = false;
-    a.push(Action::Send(
-        Peer::O,""")
+    abort_tail(s, a, reason);""", """    abort_n(a, s.id, &reason);
+    abort_tail(s, a, reason);""")
 
-mutant("M13", ["L2b", "P5"], "supervisor.rs", """) if got == id => commit(&mut s, &mut a),""", """) if got == id => abort_after_begin(&mut s, &mut a, "x".to_string()),""")
+mutant("M13", ["L2b"], "incumbent.rs", """        (Wait::AbortAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::Rebind);
+            s.wait = Wait::AbortRebind;
+        }""", """        (Wait::AbortAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::CallResume);
+            s.wait = Wait::AbortResume { was_sealed: true };
+        }""")
 
 mutant("M14", ["L3", "P9", "P9b"], "incumbent.rs", """            s.session = Session::default();
 """, """""")

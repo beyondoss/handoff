@@ -35,7 +35,7 @@ pub enum Wait {
         id: HandoffId,
         proto: ProtoVersion,
     },
-    /// `Ready` written (or being written).
+    /// N owns the handoff: `announce_ready` has returned.
     Announced,
     Failed,
 }
@@ -84,8 +84,10 @@ pub enum Action {
     Handshook,
     /// `Begin` matched: hand back the `BegunSuccessor`.
     Begun,
-    /// `Ready` is on the wire: `announce_ready` returns `Ok`.
-    Announced,
+    /// `Ready` is on the wire: `announce_ready` returns `Ok`. `supervisor_gone`
+    /// is set when the write failed because S vanished: a supervisor that is
+    /// gone cannot abort, so N, which holds the flock, is the incumbent.
+    Announced { supervisor_gone: bool },
     /// Crash-injection point (test builds only).
     Crash(&'static str),
     /// The step failed: the call returns this error.
@@ -170,7 +172,17 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                 },
             });
             a.push(Action::Crash(points::N_AFTER_READY_SENT));
-            a.push(Action::Announced);
+            a.push(Action::Announced {
+                supervisor_gone: false,
+            });
+            s.wait = Wait::Announced;
+        }
+        // The `Ready` write failed: S is gone. It can no longer abort, and N
+        // holds the flock, so N is the incumbent.
+        (Wait::Begun { .. } | Wait::Announced, Event::SendFailed) => {
+            a.push(Action::Announced {
+                supervisor_gone: true,
+            });
             s.wait = Wait::Announced;
         }
 
