@@ -23,6 +23,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (crash-points enabled)
         run: cargo clippy -p beyond-handoff --features crash-points --all-targets -- -D warnings
+      - name: Clippy (trace enabled)
+        run: cargo clippy -p beyond-handoff --features trace --all-targets -- -D warnings
 
   test:
     name: Test
@@ -53,6 +55,10 @@ jobs:
         run: cargo test --workspace --lib --tests
       - name: Stress test (FD stability)
         run: cargo test -p handoff-tests --test stress
+      - name: Trace conformance (macOS)
+        # The shells' recorded steps against the kernels and the model, on the
+        # platform whose sockets, flock and process timing differ.
+        run: cargo test -p handoff-tests --test conformance --test happy_path --test crash_matrix -- --test-threads=1
 
   cross-check:
     name: Cross-compile (FreeBSD)
@@ -89,6 +95,27 @@ jobs:
         # log output coherent on failure without slowing the suite — each
         # scenario takes <100ms.
         run: cargo test -p handoff-tests --test crash_matrix --test happy_path -- --test-threads=1 --nocapture
+
+  conformance:
+    name: Trace conformance (shells vs kernels vs model)
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build fixture binaries
+        run: cargo build -p handoff-tests --bins --tests
+      - name: Shells match every kernel variant explicitly
+        run: cargo test -p beyond-handoff --test shell_exhaustive
+      - name: Check every scenario's trace
+        env:
+          RUST_LOG: warn
+        # Each scenario's fixture checks its processes' trace records on drop:
+        # the batch rules, then refinement into the Stateright model. The
+        # conformance test shows the checker rejects a tampered trace.
+        run: cargo test -p handoff-tests --test conformance --test crash_matrix --test happy_path --test wire_race --test slow_seal --test stress -- --test-threads=1
 
   mixed-version:
     name: Mixed versions (0.1.4 against this build)
