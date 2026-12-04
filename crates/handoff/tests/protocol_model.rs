@@ -1820,6 +1820,9 @@ impl Model for Proto {
                     && Proto::serving(w, 0)
                     && w.report.is_none()
             }),
+            Property::sometimes("reach-nostartid: restart kept the journal over an orphan", |m, w: &W| {
+                m.terminal(w) && w.reap_failed && w.disk.is_some() && w.ps[w.n_idx].alive
+            }),
             Property::sometimes("reach: O gave up its flock re-acquire", |m, w: &W| {
                 m.terminal(w) && !w.ps[0].alive && w.crashes == 1 && w.victim == Some(Victim::S)
             }),
@@ -2020,7 +2023,7 @@ fn s_send(w: &mut W, peer: sk::Peer, m: Message, fail: bool, can_fail: bool) {
 /// counterexample (it is printed); every other one must hold. `sometimes`
 /// properties must be reached unless named in `unreached`.
 fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'static str]) {
-    let (hang_n, embedded) = (proto.hang_n, proto.embedded);
+    let (hang_n, embedded, no_start_id) = (proto.hang_n, proto.embedded, proto.no_start_id);
     let checker = proto.checker().threads(4).spawn_bfs().join();
     let states = checker.unique_state_count();
     eprintln!("[{name}] unique states: {states}");
@@ -2032,6 +2035,7 @@ fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'s
             // in the configurations that have them.
             if (p.name.starts_with("reach-hang") && !hang_n)
                 || (p.name.starts_with("reach-embedded") && !embedded)
+                || (p.name.starts_with("reach-nostartid") && !no_start_id)
             {
                 continue;
             }
@@ -2182,14 +2186,11 @@ fn model_retry_without_start_id() {
         "retry-no-start-id",
         Proto {
             max_crashes: 1,
-            max_faults: 0,
+            max_faults: 1,
             max_handoffs: 2,
             restart: true,
             retry: true,
-            slow_restart: true,
             fair_timeouts: true,
-            prompt_n: true,
-            resume_err: false,
             no_start_id: true,
             ..main_cfg()
         },
@@ -2199,8 +2200,6 @@ fn model_retry_without_start_id() {
             "reach: aborted after Begin, O resumed",
             "reach: aborted, O's resume hook failed",
             "reach: aborted, S reports O's failed resume",
-            "reach: S crashed, O serving again",
-            "reach: S crashed, N took over",
         ],
     );
 }
@@ -2370,15 +2369,13 @@ fn probe_configs() {
         "retry-no-start-id",
         Proto {
             max_crashes: 1,
-            max_faults: 0,
+            max_faults: 1,
             max_handoffs: 2,
             restart: true,
             retry: true,
-            slow_restart: true,
             fair_timeouts: true,
-            prompt_n: true,
             no_start_id: true,
-            ..infallible.clone()
+            ..main_cfg()
         },
     );
     let embedded = Proto {

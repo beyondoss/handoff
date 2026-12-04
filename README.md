@@ -196,6 +196,18 @@ if outcome.committed {
 }
 ```
 
+## Integration notes for embedders
+
+If the supervisor runs inside the incumbent's process (a `SIGHUP` handler that spawns a thread calling `perform_handoff`, with `Incumbent::serve` on another thread, as beyond's `handoff-support` does), these behaviours changed and the embedding runtime must handle them:
+
+1. **`serve()` returns `Ok(())` later.** After a `Commit` the incumbent no longer exits at once: it returns only when a live process owns the control socket (the successor has bound it), normally within milliseconds, at most `COMMIT_TAKEOVER` (10 s) if the successor is slow. `Ok(())` means "the successor owns the socket" (committed or taken over); the process should exit then, as before.
+2. **`serve()` may resume after a `Commit`.** If the successor dies before it binds, the incumbent takes the flock back, republishes its control socket, calls `resume_after_abort` and keeps serving; `serve()` does not return. Nothing for the embedder to do, but `resume_after_abort` can now run after a `Commit`.
+3. **`serve()` has a new terminal error.** `Err(Error::Timeout("successor to take over the control socket"))`: a successor holds the flock, never took over, and could not be killed (no start id on this platform, or the kill failed). Like `Err(Error::ResumeFailed(_))` and a lost flock it is **terminal: the process must exit** (instd's runtime already does: a dropped commit channel ends `wait_for_exit` with `Shutdown`), not keep running without a serve loop, so the service manager restarts it.
+4. **`perform_handoff` outcomes.** `committed: true` now means the successor answered `Hello` on the control socket. `committed: false` with `abort_reason = "successor exited after Ready"` can arrive after the `Commit` was sent (the incumbent has resumed). A new `Err(Error::Timeout("successor to take over the control socket"))` means the outcome is unknown: nobody answered for 5 s; the incumbent may be waiting for the successor, so "predecessor still serving" is not a safe thing to log for an `Err`. A later `SIGHUP` handoff can fail to connect until the incumbent settles.
+5. **The incumbent may kill the successor.** At the takeover bound (10 s after a `Commit`; after losing the supervisor, the handoff deadline and at least 10 s) the incumbent kills the successor named in `PrepareHandoff` if its start id still matches. In an embedding process that spawned the successor, the killed child stays a zombie until its `Child` is waited on.
+6. **A panicking supervisor thread** still kills the successor while it is armed (before the `Commit`); a process death after `Begin` leaves the successor to take over by itself (it holds the flock, and its `Ready` write fails). Keep the service manager from killing the successor with the process (`KillMode=process`).
+7. **`resume_from_journal` can fail with `Error::OrphanedSuccessor { pid }`** where the successor's identity cannot be verified (a platform without a start id, or a 0.1.x journal): the journal is kept; kill the process or delete the journal.
+
 ## Crates
 
 - [`handoff`](./crates/handoff): the library. Sync, no async runtime dependency. Implement `Drainable`; spawn `Incumbent::serve` on a dedicated thread.
