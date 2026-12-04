@@ -62,6 +62,12 @@ pub enum Item {
     IExec(IEx),
     NStep(Step<nk::State, nk::Event, nk::Action>),
     NExec(NEx),
+    /// The cold start's first state (`ik::State::cold_start`).
+    IStart {
+        t: u64,
+        state: ik::State,
+        actions: Vec<ik::Action>,
+    },
     SStart {
         t: u64,
         id: handoff::HandoffId,
@@ -140,6 +146,7 @@ pub fn read_dir(dir: &Path) -> Result<Vec<Process>, String> {
 fn rec_time(r: &Rec) -> u64 {
     match r {
         Rec::I(s) => s.t,
+        Rec::IStart { t, .. } => *t,
         Rec::S(s) => s.t,
         Rec::N(s) => s.t,
         Rec::R(s) => s.t,
@@ -187,6 +194,7 @@ fn io(a: &Act) -> Io {
                 Yields(&["AcquireOk", "AcquireErr", "TakenOver", "TakeoverTimedOut"])
             }
             ik::Action::KillSuccessor => Yields(&["TakenOver", "SuccessorKilled", "KillFailed"]),
+            ik::Action::ColdTry => Yields(&["AcquireOk", "ColdHeld", "AcquireErr"]),
             ik::Action::Rebind => Yields(&["RebindOk", "RebindErr"]),
             ik::Action::Send(_) | ik::Action::SendHeartbeat => Fallible("SendFailed"),
             ik::Action::ReleaseLock
@@ -312,6 +320,11 @@ pub fn parse(p: &Process) -> Result<Parsed, String> {
                         "{who}: {:?} began and the process went on without it returning",
                         o.act
                     ));
+                }
+                // A cold start that took the flock goes on as an incumbent,
+                // whose chain starts at `State::new`.
+                if matches!(&o.act, Act::I(ik::Action::Exit(ik::ExitKind::ColdStarted))) {
+                    li = None;
                 }
                 push_exec(&mut out.items, o.act, o.pre, None, None);
             }
@@ -465,6 +478,23 @@ pub fn parse(p: &Process) -> Result<Parsed, String> {
                 out.items.push(Item::SStart {
                     t: *t,
                     id: *id,
+                    state: state.clone(),
+                    actions: actions.clone(),
+                });
+            }
+            Rec::IStart { t, state, actions } => {
+                flush_terminal!();
+                if !expected.is_empty() || yielded.is_some() || li.is_some() {
+                    return Err(format!("{who}: a cold start began with work outstanding"));
+                }
+                let (st, acts) = ik::State::cold_start();
+                if st != *state || acts != *actions {
+                    return Err(format!("{who}: recorded start is not `State::cold_start`"));
+                }
+                li = Some(state.clone());
+                expected = actions.iter().cloned().map(Act::I).collect();
+                out.items.push(Item::IStart {
+                    t: *t,
                     state: state.clone(),
                     actions: actions.clone(),
                 });

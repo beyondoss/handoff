@@ -61,6 +61,23 @@ pub struct StateJournal {
     /// platform cannot tell, and in a journal 0.1.x wrote: the settle then
     /// goes by the pid alone.
     pub incumbent_start: Option<u64>,
+    /// The handoff's overall deadline in milliseconds, so that a cold start
+    /// that finds a successor holding the flock can wait as long as the
+    /// handoff's own bound before it kills it. `None` in a journal 0.2.1 or
+    /// 0.1.x wrote: the wait is then the floor alone.
+    pub deadline_ms: Option<u64>,
+}
+
+/// The journal as 0.2.0 and 0.2.1 wrote it, without `deadline_ms`.
+#[derive(Deserialize)]
+struct StateJournalV2 {
+    handoff_id: HandoffId,
+    phase: Phase,
+    incumbent_pid: u32,
+    successor_pid: Option<u32>,
+    started_at_unix_ms: u64,
+    successor_start: Option<u64>,
+    incumbent_start: Option<u64>,
 }
 
 /// The journal as 0.1.x wrote it, without `successor_start` and
@@ -112,17 +129,30 @@ impl StateJournal {
             Ok(bytes) => Ok(Some(match postcard::from_bytes(&bytes) {
                 Ok(j) => j,
                 // A journal written by 0.1.x ends before `successor_start`.
-                Err(e) => match postcard::from_bytes::<StateJournalV1>(&bytes) {
-                    Ok(v1) => Self {
-                        handoff_id: v1.handoff_id,
-                        phase: v1.phase,
-                        incumbent_pid: v1.incumbent_pid,
-                        successor_pid: v1.successor_pid,
-                        started_at_unix_ms: v1.started_at_unix_ms,
-                        successor_start: None,
-                        incumbent_start: None,
+                Err(e) => match postcard::from_bytes::<StateJournalV2>(&bytes) {
+                    Ok(v2) => Self {
+                        handoff_id: v2.handoff_id,
+                        phase: v2.phase,
+                        incumbent_pid: v2.incumbent_pid,
+                        successor_pid: v2.successor_pid,
+                        started_at_unix_ms: v2.started_at_unix_ms,
+                        successor_start: v2.successor_start,
+                        incumbent_start: v2.incumbent_start,
+                        deadline_ms: None,
                     },
-                    Err(_) => return Err(e.into()),
+                    Err(_) => match postcard::from_bytes::<StateJournalV1>(&bytes) {
+                        Ok(v1) => Self {
+                            handoff_id: v1.handoff_id,
+                            phase: v1.phase,
+                            incumbent_pid: v1.incumbent_pid,
+                            successor_pid: v1.successor_pid,
+                            started_at_unix_ms: v1.started_at_unix_ms,
+                            successor_start: None,
+                            incumbent_start: None,
+                            deadline_ms: None,
+                        },
+                        Err(_) => return Err(e.into()),
+                    },
                 },
             })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -169,6 +199,7 @@ mod tests {
             started_at_unix_ms: 1_700_000_000_000,
             successor_start: Some(99),
             incumbent_start: Some(77),
+            deadline_ms: Some(5000),
         };
         original.write_atomic(&path).unwrap();
         let loaded = StateJournal::read(&path).unwrap().unwrap();
@@ -177,6 +208,7 @@ mod tests {
         assert_eq!(loaded.successor_pid, Some(5678));
         assert_eq!(loaded.successor_start, Some(99));
         assert_eq!(loaded.incumbent_start, Some(77));
+        assert_eq!(loaded.deadline_ms, Some(5000));
         assert_eq!(loaded.handoff_id, original.handoff_id);
         // 0.1.x reads a journal written now: the extra field is ignored.
         let v1: StateJournalV1 =

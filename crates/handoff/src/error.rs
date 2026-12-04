@@ -49,6 +49,12 @@ pub enum Error {
     #[error("data-dir lock held by pid {holder_pid}")]
     LockHeld { holder_pid: i32 },
 
+    /// A cold start found a successor that held the flock bind the control
+    /// socket while it waited: that process is the incumbent, and this one
+    /// stands down.
+    #[error("a running incumbent owns the control socket; standing down")]
+    Superseded,
+
     #[error("refused to break lock held by live process {holder_pid}")]
     StaleLockBreakRefused { holder_pid: i32 },
 

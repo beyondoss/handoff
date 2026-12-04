@@ -147,3 +147,27 @@ mutant("M19", ["P6", "P10"], "supervisor.rs", """            | Event::OwnerForei
 # A restart's settle takes an answer from N while the journaled incumbent still
 # runs: the handoff that follows runs over a parked O.
 mutant("M20", ["P6", "P10", "L1", "L3"], "supervisor.rs", """            ) => (Wait::Probe(n), vec![Action::ProbeIncumbent]),""", """            ) if false => (Wait::Probe(n), vec![Action::ProbeIncumbent]),""")
+
+# A cold start that kills the holder it could not identify (no start id).
+mutant("MC1", ["P5"], "incumbent.rs", """        (Wait::ColdTry, Event::ColdHeld { .. }) => {
+            a.push(Action::Exit(ExitKind::HolderLive));
+            s.wait = Wait::Exited;
+        }""", """        (Wait::ColdTry, Event::ColdHeld { .. }) => {
+            a.push(Action::AcquireLock { retry: true });
+            s.wait = Wait::RecoverAcquire;
+        }""")
+
+# A cold start that kills the named holder at once, without waiting out the
+# handoff's bound: it kills a successor that is still initializing.
+mutant("MC2", ["P5"], "incumbent.rs", """                listener: false,
+            },
+        ) => {
+            a.push(Action::AcquireLock { retry: true });
+            s.wait = Wait::RecoverAcquire;
+        }""", """                listener: false,
+            },
+        ) => {
+            s.killed = true;
+            a.push(Action::KillSuccessor);
+            s.wait = Wait::RecoverKill;
+        }""")

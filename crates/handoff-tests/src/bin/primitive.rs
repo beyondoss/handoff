@@ -54,7 +54,9 @@ fn main() -> Result<()> {
 }
 
 fn run_cold_start(data_dir: &std::path::Path, control_socket: &std::path::Path) -> Result<()> {
-    let lock = DataDirLock::acquire(data_dir).context("acquire flock")?;
+    let journal = std::env::var_os("HANDOFF_JOURNAL").map(std::path::PathBuf::from);
+    let lock = handoff::acquire_cold_start(data_dir, control_socket, journal.as_deref())
+        .context("acquire flock")?;
     let incumbent =
         Incumbent::bind_cold_start(control_socket, lock).context("bind control socket")?;
     write_marker_pid("incumbent-pid", std::process::id());
