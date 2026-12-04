@@ -559,7 +559,7 @@ The numbered list is the original statement of the invariants; the table below i
 | P4 | commit-implies-ready: S sends `Commit` / disarms `ChildGuard` only after `Ready` with the same id | model `P4 commit-implies-ready`; integration `crash_matrix::supervisor_crashes_after_ready_recv_n_takes_over` | holds |
 | P5 | no-orphan-kill: after S received `Ready`, nothing kills N | model `P5 no-orphan-kill`; integration `wire_race::ready_in_flight_past_deadline_*` | holds |
 | P6 | committed-is-terminal: O never resumes writing after receiving `Commit` | model `P6 committed-is-terminal`; integration `crash_matrix::incumbent_crashes_after_commit_recv` | holds |
-| P7 | id-fencing: a frame with a foreign handoff id does not have its own effect | model `P7 id-fencing` (stale-id config); integration `protocol_violations`, `concurrent_handoff` | **red**: N's `Abort` ignores the id (`kernel/successor.rs`, `Message::Abort { reason, .. }`); the other seven id-carrying frames are fenced |
+| P7 | id-fencing: a frame with a foreign handoff id does not have its own effect | model `P7 id-fencing` (stale-id config); integration `protocol_violations`, `concurrent_handoff`, `successor_wire` | holds (N's `Abort` was the one frame that ignored the id; it now fails N with a protocol error, like a `Begin` with a foreign id) |
 | P8 | journal-truthful: the journal never shows a phase later than S has acknowledged | model `P8 journal-truthful`; integration `crash_matrix` journal-phase asserts | holds |
 | P9 | no-double-resume: `resume_after_abort` is called at most once per abort | model `P9 no-double-resume`; refinement `P9b` (never again after a successful resume) | **red** for P9, holds for P9b: when seal fails and the first resume call also fails, the session cleanup calls resume a second time (a retry, not a repeat of a success) |
 | P10 | reported-state-true: `committed: true` => N serves; `committed: false` => O serves (or O is dead and nothing serves), judged at quiescence unless a process crashes after S's decision | model `P10 reported-state-true` | **red**: `ResumeAfterAbort` has no ack, so S reports `committed: false` while O's resume hook failed; N can die between writing `Ready` and S reading it, and S commits a dead N; and in the retry config the first handoff's orphaned N serves while the second handoff reports `committed: false` |
@@ -585,7 +585,7 @@ Every property has a kernel mutant that turns it red. The sweep is `mise run tes
 | P4 | M4: `Ready` timeout commits instead of aborting (`kernel/supervisor.rs`) |
 | P5 | M5: `commit` also kills N after disarming |
 | P6 | M6: `Commit` handled as `Abort` |
-| P7 | M7: `SealRequest` id check weakened to "any active id" (stale-`SealRequest` config) |
+| P7 | M7: `SealRequest` id check weakened to "any active id" (stale-`SealRequest` config); M7b: N's `Abort` id check removed (stale-`Abort` config) |
 | P8 | M8: `Journal(Draining)` written as `Journal(Sealing)` |
 | P9, P9b | M9: resume after `SealFailed` leaves `drained` set, so cleanup resumes again |
 | P10 | M10: `SealFailed` reported as committed (stale-id configs, where P10 is otherwise green) |

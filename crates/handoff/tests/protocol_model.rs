@@ -1661,15 +1661,10 @@ fn model_stale_ids() {
     check(
         "stale-ids",
         base.clone(),
-        &[
-            "P7 id-fencing",
-            "L2 abort-restores",
-            "L2b abort-restores-control-socket",
-        ],
+        &["L2 abort-restores", "L2b abort-restores-control-socket"],
         unreached,
     );
-    // Which frame kinds break P7: only the successor's Abort, which does not
-    // compare ids.
+    // Which frame kinds break P7 (none: every id-carrying frame is fenced).
     for kind in [
         "SealRequest",
         "Commit",
@@ -1792,7 +1787,13 @@ fn probe_configs() {
             ..fair.clone()
         },
     );
-    for kind in ["SealRequest", "Commit", "ResumeAfterAbort", "Begin"] {
+    for kind in [
+        "SealRequest",
+        "Commit",
+        "ResumeAfterAbort",
+        "Begin",
+        "Abort",
+    ] {
         probe(
             &format!("stale-{kind}"),
             Proto {

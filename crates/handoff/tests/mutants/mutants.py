@@ -32,6 +32,8 @@ mutant("M7", ["P7"], "incumbent.rs", """            if s.session.active != Some(
                 return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""", """            if s.session.active.is_none() {
                 return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""")
 
+mutant("M7b", ["P7"], "successor.rs", """            Message::Abort { handoff_id, reason } if handoff_id == id => {""", """            Message::Abort { handoff_id: _, reason } if true => {""")
+
 mutant("M8", ["P8"], "supervisor.rs", """            a.push(Action::Journal(Phase::Draining));""", """            a.push(Action::Journal(Phase::Sealing));""")
 
 mutant("M9", ["P9", "P9b"], "incumbent.rs", """        (Wait::SealFailedResume, Event::ResumeOk) => {

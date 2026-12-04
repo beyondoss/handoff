@@ -1,4 +1,5 @@
 //! Shared test helpers for handoff integration tests.
+#![allow(dead_code)]
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -69,5 +70,38 @@ impl Drainable for MockDrainable {
 
     fn snapshot_state(&self) -> StateSnapshot {
         StateSnapshot::default()
+    }
+}
+
+/// A real [`handoff::Successor`] on one end of a socketpair; the test plays
+/// the supervisor on the other end.
+#[allow(dead_code)]
+pub struct SuccessorRig {
+    pub supervisor: UnixStream,
+    pub successor: handoff::Successor,
+}
+
+/// Build a [`SuccessorRig`] the way a spawned successor sees it: through
+/// `HANDOFF_ROLE` / `HANDOFF_SOCK_FD` and `detect_role`. The environment is
+/// process-global, so the detection runs under a lock.
+#[allow(dead_code)]
+pub fn successor_rig() -> SuccessorRig {
+    use std::os::fd::IntoRawFd;
+    static ENV: Mutex<()> = Mutex::new(());
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let (supervisor, n_end) = UnixStream::pair().unwrap();
+    let fd = n_end.into_raw_fd();
+    // SAFETY: serialized by `ENV`; no other thread of these tests reads the
+    // handoff variables concurrently.
+    unsafe {
+        std::env::set_var("HANDOFF_ROLE", "successor");
+        std::env::set_var("HANDOFF_SOCK_FD", fd.to_string());
+    }
+    match handoff::detect_role().expect("detect_role") {
+        handoff::Role::Successor(successor) => SuccessorRig {
+            supervisor,
+            successor,
+        },
+        _ => panic!("expected the successor role"),
     }
 }

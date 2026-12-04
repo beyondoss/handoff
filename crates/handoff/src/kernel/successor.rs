@@ -142,7 +142,16 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                     "Begin handoff_id {handoff_id} does not match handshake id {id}"
                 )),
             ),
-            Message::Abort { reason, .. } => fail(&mut s, &mut a, Failure::Aborted(reason)),
+            Message::Abort { handoff_id, reason } if handoff_id == id => {
+                fail(&mut s, &mut a, Failure::Aborted(reason))
+            }
+            Message::Abort { handoff_id, .. } => fail(
+                &mut s,
+                &mut a,
+                Failure::Protocol(format!(
+                    "Abort handoff_id {handoff_id} does not match handshake id {id}"
+                )),
+            ),
             Message::Heartbeat { .. } => a.push(Action::ReadFrame),
             other => fail(&mut s, &mut a, Failure::Unexpected(short_name(&other))),
         },
