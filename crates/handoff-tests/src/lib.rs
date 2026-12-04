@@ -90,6 +90,11 @@ pub struct Fixture {
     pub logs: PathBuf,
     pub primitive_binary: PathBuf,
     pub supervisor_binary: PathBuf,
+    /// Binary to cold-start as the initial incumbent, when it is not
+    /// `primitive_binary` (which the supervisor spawns as the successor).
+    /// Lets a test pair an incumbent of one version with a successor of
+    /// another.
+    pub incumbent_binary: Option<PathBuf>,
 }
 
 /// Build a [`Fixture`] from a test, resolving the fixture binary paths at
@@ -128,8 +133,16 @@ impl Fixture {
             logs,
             primitive_binary,
             supervisor_binary,
+            incumbent_binary: None,
             _root: root,
         }
+    }
+
+    /// Cold-start `binary` as the initial incumbent instead of the primitive
+    /// the supervisor spawns as the successor.
+    pub fn with_incumbent_binary(mut self, binary: PathBuf) -> Self {
+        self.incumbent_binary = Some(binary);
+        self
     }
 
     /// Cold-start the primitive binary as the initial incumbent. Returns a
@@ -321,7 +334,11 @@ impl PrimitiveBuilder<'_> {
     /// Spawn the primitive subprocess. Blocks until the primitive has
     /// written its `serving.marker`, or `timeout` elapses.
     pub fn spawn(self, ready_timeout: Duration) -> Process {
-        let binary = &self.fixture.primitive_binary;
+        let binary = self
+            .fixture
+            .incumbent_binary
+            .as_ref()
+            .unwrap_or(&self.fixture.primitive_binary);
         let log_path = self.fixture.logs.join("primitive.log");
         let mut cmd = Command::new(binary);
         cmd.env("HANDOFF_DATA_DIR", &self.fixture.data_dir)
