@@ -258,7 +258,9 @@ fn drive(control: &mut UnixStream, kernel: &mut nk::State, event: nk::Event) -> 
 fn negotiated(kernel: &nk::State) -> (HandoffId, ProtoVersion) {
     match kernel.wait {
         nk::Wait::Begin { id, proto } | nk::Wait::Begun { id, proto } => (id, proto),
-        w => unreachable!("BUG: successor kernel in {w:?} has no negotiated handoff"),
+        w @ (nk::Wait::Init | nk::Wait::Ack | nk::Wait::Announced | nk::Wait::Failed) => {
+            unreachable!("BUG: successor kernel in {w:?} has no negotiated handoff")
+        }
     }
 }
 
