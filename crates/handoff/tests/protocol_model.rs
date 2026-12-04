@@ -459,7 +459,11 @@ fn local(a: &sk::Action) -> bool {
 /// anything else sits between (a send, a kill), they are separate transitions
 /// and the world may change in between.
 fn s_fuse(w: &mut W) {
-    let Some(ret) = w.s.q.iter().position(|a| matches!(a, sk::Action::Return(_))) else {
+    let Some(ret) =
+        w.s.q
+            .iter()
+            .position(|a| matches!(a, sk::Action::Return(_)))
+    else {
         return;
     };
     if !w.s.q[..ret].iter().all(local) {
@@ -1116,11 +1120,7 @@ impl Model for Proto {
         }
         if w.crashes < self.max_crashes {
             if w.s.alive {
-                out.push(Act::Crash(if self.embedded {
-                    Who::SPanic
-                } else {
-                    Who::S
-                }));
+                out.push(Act::Crash(if self.embedded { Who::SPanic } else { Who::S }));
             }
             for p in 0..MAX_PROCS {
                 if w.ps[p].alive {
@@ -1606,8 +1606,8 @@ impl Model for Proto {
                     Who::S | Who::SPanic => {
                         // A panic unwinds `perform_handoff`: the guard kills N
                         // if the kernel had not disarmed it.
-                        let armed = who == Who::SPanic
-                            && w.s.k.as_ref().is_some_and(|k| k.child_armed);
+                        let armed =
+                            who == Who::SPanic && w.s.k.as_ref().is_some_and(|k| k.child_armed);
                         w.s.alive = false;
                         w.s.k = None;
                         w.s.q.clear();
@@ -1744,7 +1744,8 @@ impl Model for Proto {
                 if !m.terminal(w) || w.hangs == 0 || o_crashed {
                     return true;
                 }
-                let holds = (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].hung && w.flock == Some(p));
+                let holds =
+                    (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].hung && w.flock == Some(p));
                 if holds {
                     return false;
                 }
@@ -1798,13 +1799,16 @@ impl Model for Proto {
             Property::sometimes("reach: S crashed, N took over", |m, w: &W| {
                 m.terminal(w) && w.victim == Some(Victim::S) && Proto::serving(w, 1)
             }),
-            Property::sometimes("reach-hang: hung successor reaped, O serving", |m, w: &W| {
-                m.terminal(w)
-                    && w.hangs > 0
-                    && w.crashes == 0
-                    && !w.ps[w.n_idx].alive
-                    && Proto::serving(w, w.o_idx)
-            }),
+            Property::sometimes(
+                "reach-hang: hung successor reaped, O serving",
+                |m, w: &W| {
+                    m.terminal(w)
+                        && w.hangs > 0
+                        && w.crashes == 0
+                        && !w.ps[w.n_idx].alive
+                        && Proto::serving(w, w.o_idx)
+                },
+            ),
             Property::sometimes("reach-embedded: process crash, N took over", |m, w: &W| {
                 m.terminal(w)
                     && !w.ps[0].alive
@@ -1820,9 +1824,12 @@ impl Model for Proto {
                     && Proto::serving(w, 0)
                     && w.report.is_none()
             }),
-            Property::sometimes("reach-nostartid: restart kept the journal over an orphan", |m, w: &W| {
-                m.terminal(w) && w.reap_failed && w.disk.is_some() && w.ps[w.n_idx].alive
-            }),
+            Property::sometimes(
+                "reach-nostartid: restart kept the journal over an orphan",
+                |m, w: &W| {
+                    m.terminal(w) && w.reap_failed && w.disk.is_some() && w.ps[w.n_idx].alive
+                },
+            ),
             Property::sometimes("reach: O gave up its flock re-acquire", |m, w: &W| {
                 m.terminal(w) && !w.ps[0].alive && w.crashes == 1 && w.victim == Some(Victim::S)
             }),

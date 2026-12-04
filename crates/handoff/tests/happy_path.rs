@@ -159,5 +159,8 @@ fn commit_over_a_dead_successor_resumes() {
         }
     }
     assert_eq!(state.lock().unwrap().resumed, 1);
-    assert!(DataDirLock::acquire(&data_dir).is_err(), "O holds the flock again");
+    assert!(
+        DataDirLock::acquire(&data_dir).is_err(),
+        "O holds the flock again"
+    );
 }

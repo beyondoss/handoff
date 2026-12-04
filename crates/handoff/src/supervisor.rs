@@ -349,16 +349,15 @@ impl Supervisor {
                         None => sk::resume::Event::ProbeTimedOut,
                     }
                 }
-                sk::resume::Action::ReapSuccessor => match journal
-                    .as_ref()
-                    .map_or(Ok(()), |j| self.reap_successor(j))
-                {
-                    Ok(()) => sk::resume::Event::Reaped,
-                    Err(e) => {
-                        last_err = Some(e);
-                        sk::resume::Event::ReapFailed
+                sk::resume::Action::ReapSuccessor => {
+                    match journal.as_ref().map_or(Ok(()), |j| self.reap_successor(j)) {
+                        Ok(()) => sk::resume::Event::Reaped,
+                        Err(e) => {
+                            last_err = Some(e);
+                            sk::resume::Event::ReapFailed
+                        }
                     }
-                },
+                }
                 sk::resume::Action::DeleteJournal => {
                     let path = self
                         .journal_path
@@ -504,7 +503,10 @@ impl Supervisor {
         }
         let Some(start) = j.successor_start.filter(|_| process::START_ID_SUPPORTED) else {
             return if pid_alive(pid) {
-                tracing::error!(pid, "successor of a crashed handoff is alive and cannot be identified");
+                tracing::error!(
+                    pid,
+                    "successor of a crashed handoff is alive and cannot be identified"
+                );
                 Err(Error::OrphanedSuccessor { pid })
             } else {
                 Ok(())

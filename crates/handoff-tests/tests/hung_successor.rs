@@ -58,5 +58,8 @@ fn o_reaps_a_hung_successor_after_the_supervisor_is_lost() {
                 .unwrap_or(true),
         "the hung successor was killed"
     );
-    assert!(fx.control_socket_serves(), "O answers on the control socket");
+    assert!(
+        fx.control_socket_serves(),
+        "O answers on the control socket"
+    );
 }

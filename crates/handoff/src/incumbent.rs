@@ -28,7 +28,8 @@ use crate::lock::DataDirLock;
 use crate::metrics::events;
 use crate::process;
 use crate::protocol::{
-    Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
+    Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version,
+    short_name,
 };
 use crate::sock;
 use crate::util::now_unix_ms;
@@ -371,7 +372,10 @@ impl Incumbent {
             return ik::Event::KillFailed;
         };
         if !process::START_ID_SUPPORTED || pid <= 1 || pid == std::process::id() {
-            tracing::error!(pid, "cannot verify the successor's identity; not killing it");
+            tracing::error!(
+                pid,
+                "cannot verify the successor's identity; not killing it"
+            );
             return ik::Event::KillFailed;
         }
         match start {
