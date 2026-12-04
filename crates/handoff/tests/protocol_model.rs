@@ -55,6 +55,11 @@
 //! | `Crash`               | `_exit` at any instant (`crash_here!`, `crash.rs`, is a subset) |
 //! | `Inject`              | a frame with a foreign handoff id on a control socket           |
 
+// Processes are identified by their slot in `W::ps` (P0 the original
+// incumbent, P1/P2 the successors); loops over the slots index it on purpose,
+// and a newer clippy's `needless_range_loop` flags some of them.
+#![allow(clippy::needless_range_loop)]
+
 use handoff::drainable::{DrainReport, ReadinessSnapshot, SealReport};
 use handoff::kernel::{incumbent as ik, successor as nk, supervisor as sk};
 use handoff::protocol::{HandoffId, Message};
