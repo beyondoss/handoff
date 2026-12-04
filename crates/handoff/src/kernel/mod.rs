@@ -26,3 +26,8 @@
 pub mod incumbent;
 pub mod successor;
 pub mod supervisor;
+
+/// A static name carried by a kernel value (a crash point, a message kind).
+/// An alias so the `trace` feature's `Deserialize` can leak the string instead
+/// of borrowing it.
+pub type Name = &'static str;

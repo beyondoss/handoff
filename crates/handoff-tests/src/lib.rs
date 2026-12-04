@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod conformance;
+
 pub use handoff::crash::points;
 pub use handoff::state::Phase;
 
@@ -88,6 +90,14 @@ pub struct Fixture {
     pub journal: PathBuf,
     pub markers: PathBuf,
     pub logs: PathBuf,
+    /// Where the processes append their `handoff::trace` records.
+    pub trace_dir: PathBuf,
+    /// Check those records against the kernels and the model when the fixture
+    /// drops (see [`conformance`]).
+    check_trace: bool,
+    /// A recorded finding: the model forbids this scenario's trace (the batch
+    /// rules still hold). Says why.
+    model_gap: Option<&'static str>,
     pub primitive_binary: PathBuf,
     pub supervisor_binary: PathBuf,
     /// Binary to cold-start as the initial incumbent, when it is not
@@ -122,6 +132,8 @@ impl Fixture {
         let data_dir = path.join("data");
         let markers = path.join("markers");
         let logs = path.join("logs");
+        let trace_dir = path.join("trace");
+        std::fs::create_dir_all(&trace_dir).unwrap();
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::create_dir_all(&markers).unwrap();
         std::fs::create_dir_all(&logs).unwrap();
@@ -131,11 +143,30 @@ impl Fixture {
             data_dir,
             markers,
             logs,
+            trace_dir,
+            check_trace: true,
+            model_gap: None,
             primitive_binary,
             supervisor_binary,
             incumbent_binary: None,
             _root: root,
         }
+    }
+
+    /// This scenario's trace is one the model forbids, recorded as a finding:
+    /// the batch rules are still checked, the refinement is not. `why` names
+    /// the finding. Remove the call when the model or the code is fixed.
+    pub fn model_gap(mut self, why: &'static str) -> Self {
+        self.model_gap = Some(why);
+        self
+    }
+
+    /// Skip the trace check on drop: for runs the model's bound does not cover
+    /// (more than two handoffs) or whose processes do not trace (0.1.x
+    /// binaries).
+    pub fn without_trace_check(mut self) -> Self {
+        self.check_trace = false;
+        self
     }
 
     /// Cold-start `binary` as the initial incumbent instead of the primitive
@@ -273,7 +304,43 @@ impl Drop for Fixture {
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
+        if self.check_trace && !std::thread::panicking() {
+            self.verify_trace();
+        }
     }
+}
+
+impl Fixture {
+    /// Wait for the traced processes to be gone, then check their records.
+    /// Panics on a trace the kernels or the model forbid.
+    fn verify_trace(&self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let live = std::fs::read_dir(&self.trace_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.path().file_stem()?.to_str()?.parse::<i32>().ok())
+                .any(|pid| !process_gone(pid));
+            if !live || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Err(e) = conformance::check(&self.trace_dir, self.model_gap) {
+            panic!("trace does not conform: {e}");
+        }
+    }
+}
+
+/// Has `pid` exited (a zombie counts: it will write nothing more)?
+fn process_gone(pid: i32) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return stat
+            .rsplit_once(')')
+            .is_some_and(|(_, r)| r.trim_start().starts_with('Z'));
+    }
+    !is_alive(pid)
 }
 
 /// Builder for cold-starting a primitive. Configure crash injection and
@@ -345,6 +412,7 @@ impl PrimitiveBuilder<'_> {
             .env("HANDOFF_CONTROL_SOCKET", &self.fixture.control_socket)
             .env("HANDOFF_MARKER_DIR", &self.fixture.markers)
             .env("HANDOFF_CRASH_AT", self.crash_at.unwrap_or(""))
+            .env("HANDOFF_TRACE_DIR", &self.fixture.trace_dir)
             .env("HANDOFF_CRASH_ROLE", "primitive")
             .env("HANDOFF_CRASH_MARKER_DIR", &self.fixture.markers)
             .env(
@@ -462,6 +530,7 @@ impl SupervisorBuilder<'_> {
             .env("HANDOFF_MARKER_DIR", &self.fixture.markers)
             .env("HANDOFF_PRIMITIVE_BINARY", primitive)
             .env("HANDOFF_CRASH_AT", self.crash_at_supervisor.unwrap_or(""))
+            .env("HANDOFF_TRACE_DIR", &self.fixture.trace_dir)
             .env("HANDOFF_CRASH_ROLE", "supervisor")
             .env("HANDOFF_CRASH_MARKER_DIR", &self.fixture.markers)
             .env(

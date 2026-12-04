@@ -208,13 +208,13 @@ pub struct Successor {
 /// [`crate::kernel::successor::step`]'s; this is the I/O.
 fn drive(control: &mut UnixStream, kernel: &mut nk::State, event: nk::Event) -> Result<nk::Action> {
     let mut last_err: Option<Error> = None;
-    let (next, actions) = nk::step(kernel.clone(), event);
-    *kernel = next;
-    let mut pending: VecDeque<nk::Action> = actions.into();
+    let mut pending = step(kernel, event);
     loop {
         let action = pending
             .pop_front()
             .expect("BUG: successor kernel batch ended without a terminal or read action");
+        #[cfg(feature = "trace")]
+        crate::trace::begin(crate::trace::Act::N(action.clone()));
         let event = match action {
             nk::Action::Send { proto, msg } => match write_frame(&*control, proto, &msg) {
                 Ok(()) => None,
@@ -246,12 +246,23 @@ fn drive(control: &mut UnixStream, kernel: &mut nk::State, event: nk::Event) -> 
                 });
             }
         };
+        #[cfg(feature = "trace")]
+        crate::trace::end(event.is_some());
         if let Some(event) = event {
-            let (next, actions) = nk::step(kernel.clone(), event);
-            *kernel = next;
-            pending = actions.into();
+            pending = step(kernel, event);
         }
     }
+}
+
+/// `nk::step`, recorded when tracing is on.
+fn step(kernel: &mut nk::State, event: nk::Event) -> VecDeque<nk::Action> {
+    #[cfg(feature = "trace")]
+    let (next, actions) =
+        crate::trace::stepped(kernel.clone(), event, nk::step, crate::trace::Rec::N);
+    #[cfg(not(feature = "trace"))]
+    let (next, actions) = nk::step(kernel.clone(), event);
+    *kernel = next;
+    actions.into()
 }
 
 /// The id and protocol version the kernel settled on in the handshake.
@@ -604,7 +615,17 @@ impl<'a> HeartbeatGuard<'a> {
                 let msg = Message::Heartbeat {
                     ts_ms: now_unix_ms(),
                 };
-                if write_frame(&writer, chosen, &msg).is_err() {
+                #[cfg(feature = "trace")]
+                let pre = crate::trace::now_ns();
+                let sent = write_frame(&writer, chosen, &msg);
+                #[cfg(feature = "trace")]
+                crate::trace::emit(crate::trace::Rec::Heartbeat {
+                    pre,
+                    post: crate::trace::now_ns(),
+                    ok: sent.is_ok(),
+                    incumbent: false,
+                });
+                if sent.is_err() {
                     // Supervisor gone or socket broken — no point continuing.
                     return;
                 }

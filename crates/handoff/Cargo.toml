@@ -31,6 +31,13 @@ default = []
 # Enables `crash_here!` injection points at protocol boundaries. Used by the
 # `handoff-tests` crate's fixture binaries; off in production builds.
 crash-points = []
+# Appends one record per kernel step and executed action to
+# `$HANDOFF_TRACE_DIR/<pid>.trace`, for the conformance checker in
+# `handoff-tests`. Off in production builds.
+trace = []
+# Never enabled here. `tests/protocol_model.rs` is also compiled into
+# `handoff-tests`, where this feature (its own) selects the trace checker.
+conformance = []
 
 [dev-dependencies]
 proptest = "1"

@@ -2248,3 +2248,10 @@ fn probe_configs() {
         },
     );
 }
+
+/// The trace checker's view of the model (see `handoff-tests`'
+/// `src/conformance`): when this file is compiled there, it also compiles the
+/// refinement of recorded traces into this world.
+#[cfg(feature = "conformance")]
+#[path = "../../handoff-tests/src/conformance/refine.rs"]
+pub mod refine;

@@ -386,9 +386,11 @@ dependencies = [
  "nix",
  "postcard",
  "serde",
+ "stateright",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

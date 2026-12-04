@@ -34,7 +34,9 @@ const FD_DELTA_TOLERANCE: i64 = 16;
 
 #[test]
 fn many_handoffs_no_resource_leaks() {
-    let fx = fixture!();
+    // 100 handoffs are past the model's bound; `two_handoffs_conform` checks
+    // the same chain at the bound.
+    let fx = fixture!().without_trace_check();
     let _primitive = fx.cold_start_primitive().spawn(SPAWN);
 
     let baseline_fds = count_open_fds();
@@ -71,4 +73,16 @@ fn count_open_fds() -> usize {
     std::fs::read_dir("/dev/fd")
         .expect("/dev/fd should exist on any supported Unix")
         .count()
+}
+
+/// The chain the stress test runs, at the model's bound: two handoffs, each
+/// promoting the previous successor, checked against the kernels and the model
+/// when the fixture drops.
+#[test]
+fn two_handoffs_conform() {
+    let fx = fixture!();
+    let _primitive = fx.cold_start_primitive().spawn(SPAWN);
+    for _ in 0..2 {
+        fx.perform_handoff().run(HANDOFF).assert_clean_exit();
+    }
 }

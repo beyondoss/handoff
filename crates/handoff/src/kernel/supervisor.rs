@@ -6,10 +6,12 @@
 
 use crate::crash::points;
 use crate::error::Error;
+use crate::kernel::Name;
 use crate::protocol::{HandoffId, Message, PROTO_ACKS, ProtoVersion, short_name};
 use crate::state::Phase;
 
 /// Which peer an action addresses.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Peer {
     /// The incumbent.
@@ -20,6 +22,7 @@ pub enum Peer {
 
 /// The frame a read is waiting for. The shell derives the phase deadline
 /// from it.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Awaiting {
     Drained,
@@ -30,16 +33,30 @@ pub enum Awaiting {
 }
 
 /// Why `perform_handoff` returns `Err`. The shell maps each to an `Error`.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Failure {
     /// A connect, read, write, spawn or journal step failed; the shell holds
     /// the error.
     Io,
-    Unexpected(&'static str),
-    Timeout(&'static str),
+    Unexpected(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
+    Timeout(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
 }
 
 /// How `perform_handoff` ends.
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Done {
     Committed,
@@ -49,6 +66,7 @@ pub enum Done {
     Err(Failure),
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     /// Connect to O and exchange Hello. Result-yielding: `Done` or `StepFailed`.
@@ -71,10 +89,7 @@ pub enum Action {
     SendBestEffort(Peer, Message),
     /// Start reading frames from `peer` with the phase deadline for
     /// `awaiting`. Result-yielding: `Recv`, `ReadFailed` or `Timeout`.
-    Read {
-        peer: Peer,
-        awaiting: Awaiting,
-    },
+    Read { peer: Peer, awaiting: Awaiting },
     /// Read the next frame under the same deadline. Same events as `Read`.
     ReadMore,
     /// Kill and reap N.
@@ -91,11 +106,18 @@ pub enum Action {
     ReleaseChild,
     /// Hand N to the caller; it is now the new incumbent.
     DisarmChild,
-    Crash(&'static str),
+    Crash(
+        #[cfg_attr(
+            feature = "trace",
+            serde(deserialize_with = "crate::trace::static_str")
+        )]
+        Name,
+    ),
     /// `perform_handoff` returns.
     Return(Done),
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
     /// ConnectO or HelloN succeeded; the link speaks `proto`.
@@ -123,6 +145,7 @@ pub enum Event {
     },
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Wait {
     Start,
@@ -146,6 +169,7 @@ pub enum Wait {
     Finished,
 }
 
+#[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct State {
     pub wait: Wait,
@@ -481,6 +505,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
 pub mod resume {
     use super::*;
 
+    #[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum Wait {
         Read,
@@ -491,6 +516,7 @@ pub mod resume {
         Finished,
     }
 
+    #[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     pub enum Event {
         /// The journal read: `None` when there is no journal (or none configured).
@@ -506,6 +532,7 @@ pub mod resume {
         DeleteFailed,
     }
 
+    #[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum Action {
         /// Result-yielding: `Journal` or `JournalReadFailed`.

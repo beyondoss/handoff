@@ -19,8 +19,14 @@ path = "src/bin/primitive.rs"
 name = "handoff-test-supervisor"
 path = "src/bin/supervisor.rs"
 
+[features]
+# Names the trace checker's refinement module inside the model file that
+# `src/conformance/mod.rs` includes; see `crates/handoff/tests/protocol_model.rs`.
+default = ["conformance"]
+conformance = []
+
 [dependencies]
-handoff = { workspace = true, features = ["crash-points"] }
+handoff = { workspace = true, features = ["crash-points", "trace"] }
 libc.workspace = true
 nix.workspace = true
 serde.workspace = true
@@ -29,4 +35,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 tempfile = "3"
 anyhow = "1"
+stateright = "0.31.0"
+uuid.workspace = true
 postcard = { workspace = true }
