@@ -56,6 +56,7 @@ impl Norm {
             "last_revision_per_shard",
             "advertised_revision_per_shard",
             "listening_on",
+            "build_id",
         ] {
             s = blank_list(&s, f);
         }
@@ -130,15 +131,18 @@ fn mask(s: &str) -> String {
     out
 }
 
-/// Which stream: 0 is S, 1..=3 are P0..P2, 4..=6 their heartbeat threads.
+/// Which stream: 0 is S, then one per process slot, then one per slot's
+/// heartbeat thread.
 const S: usize = 0;
 const fn slot(p: usize) -> usize {
     1 + p
 }
 const fn hb(p: usize) -> usize {
-    4 + p
+    1 + MAX_PROCS + p
 }
-const NSTREAMS: usize = 7;
+const NSTREAMS: usize = 1 + 2 * MAX_PROCS;
+/// The most handoffs one run may hold: slot `k` is handoff `k`'s successor.
+const MAX_HANDOFFS: usize = MAX_PROCS - 1;
 const FOREVER: u64 = u64::MAX;
 
 /// How to build an act once the model's state is known (the `what` label of an
@@ -189,7 +193,7 @@ struct Ctx {
     proto: Proto,
     norm: Norm,
     streams: Vec<Vec<Item>>,
-    hbs: [Vec<(u64, u64, bool, bool)>; 3],
+    hbs: [Vec<(u64, u64, bool, bool)>; MAX_PROCS],
     /// Items of the S stream before this index are a first supervisor's
     /// `resume_from_journal` over no journal: nothing in the model.
     s_silent: usize,
@@ -198,13 +202,13 @@ struct Ctx {
     /// Items of P0's stream before this index are its cold start.
     p0_silent: usize,
     /// Spawn time per slot (a successor that left no records still died after).
-    spawn_t: [u64; 3],
+    spawn_t: [u64; MAX_PROCS],
 }
 
 #[derive(Clone)]
 struct Search {
     cur: [usize; NSTREAMS],
-    hbcur: [usize; 3],
+    hbcur: [usize; MAX_PROCS],
     last_end: [u64; NSTREAMS],
     /// S actions the model ran together with the event that decided them
     /// (`s_fuse`: local actions and the `Return`): the shell's executions of
@@ -278,9 +282,9 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
         }
     }
     starts.sort_by_key(|x| x.0);
-    if starts.len() > 2 {
+    if starts.len() > MAX_HANDOFFS {
         return Err(format!(
-            "{} handoffs in one run: the model's bound is two",
+            "{} handoffs in one run: the model's bound is {MAX_HANDOFFS}",
             starts.len()
         ));
     }
@@ -291,11 +295,11 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
             spawns.push((t, pid, k));
         }
     }
-    let mut spawn_t = [0u64; 3];
-    let mut by_slot: [Option<Parsed>; 3] = [None, None, None];
+    let mut spawn_t = [0u64; MAX_PROCS];
+    let mut by_slot: [Option<Parsed>; MAX_PROCS] = std::array::from_fn(|_| None);
     let mut rest = rest;
     for &(t, pid, k) in &spawns {
-        if k == 0 || k > 2 {
+        if k == 0 || k > MAX_HANDOFFS {
             return Err(format!("successor pid {pid} spawned outside a handoff"));
         }
         spawn_t[k] = t;
@@ -364,7 +368,7 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
 
     let mut streams: Vec<Vec<Item>> = vec![vec![]; NSTREAMS];
     streams[S] = s_items;
-    let mut hbs: [Vec<_>; 3] = [vec![], vec![], vec![]];
+    let mut hbs: [Vec<_>; MAX_PROCS] = std::array::from_fn(|_| vec![]);
     let mut p0_silent = 0;
     for (k, p) in by_slot.iter().enumerate() {
         if let Some(p) = p {
@@ -381,12 +385,18 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
         }
     }
 
+    if std::env::var_os("REFINE_DEBUG").is_some() {
+        for (i, st) in streams.iter().enumerate() {
+            eprintln!("stream {i}: {} items; spawn_t {:?}", st.len(), spawn_t);
+        }
+    }
     let ctx = Ctx {
         proto: Proto {
             max_crashes: 200,
             max_faults: 200,
-            max_handoffs: 2,
+            max_handoffs: MAX_HANDOFFS as u8,
             restart: true,
+            max_restarts: MAX_HANDOFFS as u8,
             retry: true,
             proto: proto_v,
             ext: EXT_ALL,
@@ -403,17 +413,29 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
     let w = ctx.proto.init_states().remove(0);
     let mut st = Search {
         cur: [0; NSTREAMS],
-        hbcur: [0; 3],
+        hbcur: [0; MAX_PROCS],
         last_end: [0; NSTREAMS],
         swallow: vec![],
     };
-    for k in 0..3 {
+    for k in 0..MAX_PROCS {
         st.last_end[slot(k)] = ctx.spawn_t[k];
     }
     let mut seen = HashSet::new();
     let mut best = Best::default();
     let mut path = vec![];
-    if ctx.dfs(w, st, &mut seen, &mut best, &mut path) {
+    // The search recurses once per linearized step, and a long wait (a probe
+    // that connects every 20 ms for a second) is hundreds of steps: a test
+    // thread's 2 MB stack is not enough, so the search gets its own.
+    let found = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("refine".into())
+            .stack_size(1 << 30)
+            .spawn_scoped(scope, || ctx.dfs(w, st, &mut seen, &mut best, &mut path))
+            .expect("spawn the refinement search")
+            .join()
+            .expect("the refinement search panicked")
+    });
+    if found {
         Ok(())
     } else {
         Err(best.report(&ctx))
@@ -431,7 +453,7 @@ impl Best {
     fn report(&self, ctx: &Ctx) -> String {
         let tail = self.path.len().saturating_sub(12);
         format!(
-            "the model forbids this run. {} steps linearized; the last ones:\n  {}\nthen nothing could go on:\n  {}\n(handoff ids and payloads are normalized; pids in the model are slots P0..P2)\nproto {}",
+            "the model forbids this run. {} steps linearized; the last ones:\n  {}\nthen nothing could go on:\n  {}\n(handoff ids and payloads are normalized; pids in the model are slots P0..P3)\nproto {}",
             self.depth,
             self.path[tail..].join("\n  "),
             self.stuck.join("\n  "),
@@ -443,7 +465,7 @@ impl Best {
 impl Ctx {
     fn remaining(&self, st: &Search) -> bool {
         (0..NSTREAMS).any(|s| s < 4 && st.cur[s] < self.streams[s].len())
-            || (0..3).any(|p| st.hbcur[p] < self.hbs[p].len())
+            || (0..MAX_PROCS).any(|p| st.hbcur[p] < self.hbs[p].len())
     }
 
     fn dfs(
@@ -465,12 +487,12 @@ impl Ctx {
         }
         let mut stuck = vec![];
         let mut cands: Vec<(usize, Plan)> = vec![];
-        for s in 0..4 {
+        for s in 0..=MAX_PROCS {
             for plan in self.plans(&w, &st, s, &mut stuck) {
                 cands.push((s, plan));
             }
         }
-        for p in 0..3 {
+        for p in 0..MAX_PROCS {
             if let Some(plan) = self.hb_plan(&st, p) {
                 cands.push((hb(p), plan));
             }
@@ -501,16 +523,16 @@ impl Ctx {
                     for &(c, n) in &plan.consume {
                         // A stream's end is its own last item's, not the union
                         // a joint plan spans.
-                        let end = if c >= 4 {
-                            let h = &self.hbs[c - 4][st.hbcur[c - 4] + n - 1];
+                        let end = if c >= hb(0) {
+                            let h = &self.hbs[c - hb(0)][st.hbcur[c - hb(0)] + n - 1];
                             h.1
                         } else {
                             let it = &self.streams[c][st.cur[c] + n - 1];
                             let (lo, hi) = raw_span(it);
                             if hi == FOREVER { lo } else { hi }
                         };
-                        if c >= 4 {
-                            st2.hbcur[c - 4] += n;
+                        if c >= hb(0) {
+                            st2.hbcur[c - hb(0)] += n;
                         } else {
                             st2.cur[c] += n;
                         }
@@ -583,12 +605,12 @@ impl Ctx {
     /// `(stream, hi)` of the next item of every stream.
     fn next_his(&self, st: &Search) -> Vec<(usize, u64)> {
         let mut m = vec![];
-        for s in 0..4 {
+        for s in 0..=MAX_PROCS {
             if let Some(i) = self.streams[s].get(st.cur[s]) {
                 m.push((s, span(i).1));
             }
         }
-        for p in 0..3 {
+        for p in 0..MAX_PROCS {
             if let Some(h) = self.hbs[p].get(st.hbcur[p]) {
                 m.push((hb(p), h.1));
             }
@@ -847,7 +869,13 @@ impl Ctx {
             Item::RStart { wait, actions, .. } => {
                 let mut p = plan("S restarts: resume_from_journal".into(), lo, hi, S);
                 if !silent {
-                    p.acts = vec![Mk::Fixed(Act::SRestart)];
+                    // A supervisor process that came back, or the settle a
+                    // handoff runs over the journal it finds.
+                    p.acts = vec![Mk::Fixed(if w.s.alive {
+                        Act::SSettle
+                    } else {
+                        Act::SRestart
+                    })];
                     p.post = vec![Chk::StepR(*wait, actions.clone())];
                 }
                 vec![p]
@@ -872,7 +900,7 @@ impl Ctx {
         let act = match (&e.act, &ev) {
             (_, None) => Act::SResume { fail: false },
             (A::ReadJournal, Some(E::Journal(_)))
-            | (A::ProbeIncumbent, Some(E::Probed(_)))
+            | (A::ProbeIncumbent, Some(E::Probed { .. }))
             | (A::ReapSuccessor, Some(E::Reaped))
             | (A::DeleteJournal, Some(E::DeleteOk)) => Act::SResume { fail: false },
             (A::ReadJournal, Some(E::JournalReadFailed))
@@ -1007,7 +1035,7 @@ impl Ctx {
             (sk::Action::Read { .. } | sk::Action::ReadMore, Some(E::Timeout { wall_clock })) => {
                 vec![one(base, Mk::Fixed(Act::STimeout { wall: wall_clock }))]
             }
-            (sk::Action::ProbeOwner, Some(E::Owner(_) | E::OwnerForeign)) => {
+            (sk::Action::ProbeOwner, Some(E::Owner { .. } | E::OwnerForeign { .. })) => {
                 vec![one(base, Mk::Fixed(Act::SProbe))]
             }
             (sk::Action::ProbeOwner, Some(E::OwnerTimeout)) => {
@@ -1150,8 +1178,19 @@ impl Ctx {
             }
             Item::NStep(s) => match &s.event {
                 nk::Event::Handshake { .. } => {
-                    stuck.push(format!("{who}: began its handshake, waiting for S's side"));
-                    vec![]
+                    // With S's side alive this is the joint `SHelloOk`, which
+                    // takes the item with it. With S gone (or its end of the
+                    // connection closed) N handshakes alone, and the write or
+                    // the read that follows fails.
+                    let mut pl = plan(
+                        format!("{who} handshakes against a closed connection"),
+                        lo,
+                        hi,
+                        slot(p),
+                    );
+                    pl.acts = vec![Mk::Fixed(Act::NHello(p))];
+                    pl.post = vec![Chk::StepN(p, s.after.clone(), s.actions.clone())];
+                    vec![pl]
                 }
                 nk::Event::WaitForBegin => {
                     // The model's `SHelloOk` already took this step.
@@ -1175,7 +1214,8 @@ impl Ctx {
                 if matches!(
                     w.ps[p].succ.as_ref().map(|k| k.wait),
                     Some(nk::Wait::Init | nk::Wait::Ack)
-                ) {
+                ) && w.ps[p].nq.is_empty()
+                {
                     stuck.push(format!("{who}: in its handshake, waiting for S's side"));
                     return vec![];
                 }

@@ -53,6 +53,8 @@ pub mod points {
     pub const S_AFTER_BEGIN_SENT: &str = "s-after-begin-sent";
     pub const S_AFTER_READY_RECV: &str = "s-after-ready-recv";
     pub const S_AFTER_COMMIT_SENT: &str = "s-after-commit-sent";
+    /// After the journal clear that follows a resolved commit (N answering with
+    /// O gone), before `perform_handoff` returns.
     pub const S_AFTER_JOURNAL_CLEAR: &str = "s-after-journal-clear";
 
     // Successor side — `announce_ready` in `role.rs`.

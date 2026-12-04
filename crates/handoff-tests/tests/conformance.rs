@@ -32,7 +32,7 @@ fn clone(procs: &[Process]) -> Vec<Process> {
 }
 
 fn rejected(procs: &[Process], needle: &str) {
-    match check_processes(procs, None) {
+    match check_processes(procs) {
         Ok(()) => panic!("a tampered trace passed (wanted a rejection mentioning {needle:?})"),
         Err(e) => assert!(e.contains(needle), "rejected for the wrong reason: {e}"),
     }
@@ -41,7 +41,7 @@ fn rejected(procs: &[Process], needle: &str) {
 #[test]
 fn a_real_trace_passes() {
     let t = committed_trace();
-    check_processes(&t, None).expect("a real committed handoff conforms");
+    check_processes(&t).expect("a real committed handoff conforms");
 }
 
 /// Rule (a): an action that no batch asked for.
@@ -124,4 +124,45 @@ fn a_frame_read_before_it_was_sent_is_rejected() {
         }
     }
     rejected(&t, "model");
+}
+
+/// No scenario is exempt from the model. The checker used to take a recorded
+/// "model gap" per scenario, which skipped the refinement for it; every one was
+/// closed and the mechanism removed. The only scenarios that skip the whole
+/// trace check are those the model's bound or the trace format cannot cover,
+/// and they are named here: adding one is a decision to make in this list.
+#[test]
+fn no_scenario_is_exempt_from_the_model() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let gap = ["model", "_gap"].concat();
+    let mut skipping: Vec<String> = vec![];
+    let mut stack = vec![dir.join("src"), dir.join("tests")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("read dir").flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&path).expect("read source");
+                assert!(
+                    !text.contains(&gap),
+                    "{} mentions a per-scenario model exemption; close the gap instead",
+                    path.display()
+                );
+                let call = [".without_trace", "_check()"].concat();
+                if text.contains(&call) {
+                    skipping.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    skipping.sort();
+    assert_eq!(
+        skipping,
+        // 0.1.x binaries do not trace (`mixed_version`); a hundred handoffs
+        // exceed the model's bound (`stress`); `conformance` reads the trace
+        // itself.
+        ["conformance.rs", "mixed_version.rs", "stress.rs"],
+        "the scenarios that skip the trace check changed"
+    );
 }

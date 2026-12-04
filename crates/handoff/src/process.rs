@@ -7,7 +7,43 @@
 /// the process does not exist or the platform offers no way to read it (the
 /// caller then does not signal the process).
 pub fn start_id(pid: u32) -> Option<u64> {
-    imp::start_id(pid)
+    imp::info(pid).map(|i| i.start)
+}
+
+/// Is the process `pid` still running, as the process whose start id was
+/// `start`? A zombie (exited, not yet reaped by its parent) is not running: it
+/// holds nothing and will write nothing. With no `start` (the platform cannot
+/// read one, or the identity was not recorded) any live process with the pid
+/// counts, so a reused pid reads as the old process still running; the caller
+/// then waits where it could not tell.
+pub fn is_running(pid: u32, start: Option<u64>) -> bool {
+    match (imp::info(pid), start) {
+        (Some(i), Some(s)) => !i.zombie && i.start == s,
+        (Some(i), None) => !i.zombie,
+        (None, _) => !imp::SUPPORTED && pid_alive(pid),
+    }
+}
+
+/// Does a process with this pid exist (it may be someone else's now, or a
+/// zombie)?
+pub fn pid_alive(pid: u32) -> bool {
+    // Pid 0 and anything above `i32::MAX` would signal a process group (or
+    // nothing): neither is a process.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Signal 0 only checks that the pid can be signalled.
+    matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+        Ok(()) | Err(nix::errno::Errno::EPERM)
+    )
+}
+
+/// What the platform says about a process: its start id and whether it is a
+/// zombie.
+struct Info {
+    start: u64,
+    zombie: bool,
 }
 
 /// Can [`start_id`] read a start id on this platform? Where it cannot, nothing
@@ -18,13 +54,18 @@ pub const START_ID_SUPPORTED: bool = imp::SUPPORTED;
 mod imp {
     pub const SUPPORTED: bool = true;
 
-    pub fn start_id(pid: u32) -> Option<u64> {
+    pub fn info(pid: u32) -> Option<super::Info> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // `pid (comm) state ...`; comm may contain spaces and parentheses, so
-        // split after the last `)`. `starttime` is field 22; the first field
-        // after `)` is field 3.
+        // split after the last `)`. `state` is field 3 (the first field after
+        // `)`) and `starttime` is field 22.
         let rest = stat.rsplit_once(')')?.1;
-        rest.split_whitespace().nth(19)?.parse().ok()
+        let mut fields = rest.split_whitespace();
+        let zombie = fields.next()? == "Z";
+        Some(super::Info {
+            start: fields.nth(18)?.parse().ok()?,
+            zombie,
+        })
     }
 }
 
@@ -33,7 +74,10 @@ mod imp {
 mod imp {
     pub const SUPPORTED: bool = true;
 
-    pub fn start_id(pid: u32) -> Option<u64> {
+    /// `SZOMB` in `<sys/proc.h>`.
+    const SZOMB: u32 = 5;
+
+    pub fn info(pid: u32) -> Option<super::Info> {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         // SAFETY: `info` is a valid, writable `proc_bsdinfo`; `size` is its
@@ -52,7 +96,10 @@ mod imp {
         }
         // SAFETY: the kernel filled the whole struct (`n == size`).
         let info = unsafe { info.assume_init() };
-        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+        Some(super::Info {
+            start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            zombie: info.pbi_status == SZOMB,
+        })
     }
 }
 
@@ -65,7 +112,10 @@ mod imp {
 mod imp {
     pub const SUPPORTED: bool = true;
 
-    pub fn start_id(pid: u32) -> Option<u64> {
+    /// `SZOMB` in `<sys/proc.h>`.
+    const SZOMB: libc::c_char = 5;
+
+    pub fn info(pid: u32) -> Option<super::Info> {
         let mut mib = [
             libc::CTL_KERN,
             libc::KERN_PROC,
@@ -95,7 +145,10 @@ mod imp {
         if info.ki_pid != pid as libc::pid_t {
             return None;
         }
-        Some(info.ki_start.tv_sec as u64 * 1_000_000 + info.ki_start.tv_usec as u64)
+        Some(super::Info {
+            start: info.ki_start.tv_sec as u64 * 1_000_000 + info.ki_start.tv_usec as u64,
+            zombie: info.ki_stat == SZOMB,
+        })
     }
 }
 
@@ -103,7 +156,7 @@ mod imp {
 mod imp {
     pub const SUPPORTED: bool = false;
 
-    pub fn start_id(_pid: u32) -> Option<u64> {
+    pub fn info(_pid: u32) -> Option<super::Info> {
         None
     }
 }
