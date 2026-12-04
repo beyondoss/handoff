@@ -95,3 +95,5 @@ mutant("M14b", ["L3"], "supervisor.rs", """            (Wait::Probe(Some(n)), Ev
 
 mutant("M14", ["L3", "P9", "P9b"], "incumbent.rs", """            s.session = Session::default();
 """, """""")
+
+mutant("M14c", ["P11"], "supervisor.rs", """            (Wait::Reap, Event::ReapFailed) => (Wait::Finished, vec![Action::ReturnErr]),""", """            (Wait::Reap, Event::ReapFailed) => (Wait::Delete, vec![Action::DeleteJournal]),""")

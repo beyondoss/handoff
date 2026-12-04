@@ -255,6 +255,9 @@ struct W {
     /// the answer was in flight, and S may read an answer from a process that
     /// has died since (no protocol can see that).
     answered_at: u8,
+    /// `resume_from_journal` found a live successor it could not identify and
+    /// kept the journal.
+    reap_failed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -370,6 +373,9 @@ struct Proto {
     embedded: bool,
     /// A successor can hang (alive, never makes progress again).
     hang_n: bool,
+    /// The platform cannot read a process start id (not Linux, macOS or
+    /// FreeBSD): a restart cannot verify the orphaned successor's identity.
+    no_start_id: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +995,7 @@ impl Model for Proto {
             crash_after_report: false,
             hangs: 0,
             answered_at: 0,
+            reap_failed: false,
         }]
     }
 
@@ -1330,10 +1337,17 @@ impl Model for Proto {
                         // answered: N holds nothing and cannot take over.
                         let n = w.n_idx;
                         debug_assert!(w.sock_owner != n);
-                        if w.ps[n].alive {
-                            kill(&mut w, n);
+                        if w.ps[n].alive && self.no_start_id {
+                            // Alive, identity unknowable: nothing is killed.
+                            w.reap_failed = true;
+                            w.s.gave_up = true;
+                            Some(r::Event::ReapFailed)
+                        } else {
+                            if w.ps[n].alive {
+                                kill(&mut w, n);
+                            }
+                            Some(r::Event::Reaped)
                         }
-                        Some(r::Event::Reaped)
                     }
                     r::Action::DeleteJournal => {
                         if fail {
@@ -1720,6 +1734,11 @@ impl Model for Proto {
             // (a dead O leaves nobody to do it: the service manager restarts
             // it, and its cold start refuses a flock a live process holds), and
             // with no crash and no fault but the hang, O ends up serving.
+            // An orphan that cannot be identified is neither killed nor
+            // forgotten: the journal that names it stays.
+            Property::always("P11 journal-kept-over-unidentified-orphan", |_, w: &W| {
+                !w.reap_failed || w.disk.is_some()
+            }),
             Property::always("L4 hung-successor-reaped", |m, w: &W| {
                 let o_crashed = w.crashes > 0 && !(w.o_idx < MAX_PROCS && w.ps[w.o_idx].alive);
                 if !m.terminal(w) || w.hangs == 0 || o_crashed {
@@ -1737,6 +1756,7 @@ impl Model for Proto {
             Property::always("L3 retry-completes", |m, w: &W| {
                 if !m.terminal(w)
                     || !w.s.restarted
+                    || w.reap_failed
                     || w.crashes != 1
                     || w.victim != Some(Victim::S)
                     || w.faults != 0
@@ -2067,6 +2087,7 @@ fn main_cfg() -> Proto {
         proto: PV,
         embedded: false,
         hang_n: false,
+        no_start_id: false,
     }
 }
 
@@ -2149,6 +2170,38 @@ fn model_embedded() {
         },
         &[],
         &[],
+    );
+}
+
+/// A platform without a start id: a restart that finds the orphaned successor
+/// alive fails and keeps the journal (P11) instead of clearing it over a
+/// process that can take the next handoff's flock.
+#[test]
+fn model_retry_without_start_id() {
+    check(
+        "retry-no-start-id",
+        Proto {
+            max_crashes: 1,
+            max_faults: 0,
+            max_handoffs: 2,
+            restart: true,
+            retry: true,
+            slow_restart: true,
+            fair_timeouts: true,
+            prompt_n: true,
+            resume_err: false,
+            no_start_id: true,
+            ..main_cfg()
+        },
+        &[],
+        &[
+            "reach: aborted after SealFailed",
+            "reach: aborted after Begin, O resumed",
+            "reach: aborted, O's resume hook failed",
+            "reach: aborted, S reports O's failed resume",
+            "reach: S crashed, O serving again",
+            "reach: S crashed, N took over",
+        ],
     );
 }
 
@@ -2302,16 +2355,32 @@ fn probe_configs() {
             .collect();
         eprintln!("PROBE {name}: RED={red:?}");
     };
-    let infallible = Proto {
+    let infallible_cfg = || Proto {
         resume_err: false,
         ..main_cfg()
     };
+    let infallible = infallible_cfg();
     let fair = Proto {
         fair_timeouts: true,
         prompt_n: true,
         ..infallible.clone()
     };
     probe("main", main_cfg());
+    probe(
+        "retry-no-start-id",
+        Proto {
+            max_crashes: 1,
+            max_faults: 0,
+            max_handoffs: 2,
+            restart: true,
+            retry: true,
+            slow_restart: true,
+            fair_timeouts: true,
+            prompt_n: true,
+            no_start_id: true,
+            ..infallible.clone()
+        },
+    );
     let embedded = Proto {
         embedded: true,
         ..main_cfg()

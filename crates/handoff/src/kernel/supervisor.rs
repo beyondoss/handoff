@@ -551,6 +551,9 @@ pub mod resume {
         ProbeTimedOut,
         /// The successor is gone (or was never ours to signal).
         Reaped,
+        /// The successor is running and its identity could not be established:
+        /// nothing was signalled.
+        ReapFailed,
         DeleteOk,
         DeleteFailed,
     }
@@ -565,7 +568,9 @@ pub mod resume {
         /// `Probed` or `ProbeTimedOut`.
         ProbeIncumbent,
         /// Kill and wait out the journaled successor, unless the journaled pid
-        /// is not the process that was spawned (a reused pid). Yields `Reaped`.
+        /// is not the process that was spawned (a reused pid). Yields `Reaped`,
+        /// or `ReapFailed` when the pid is alive and its identity cannot be
+        /// verified (the journal is then kept).
         ReapSuccessor,
         /// The incumbent did not settle: return the timeout, journal kept.
         ReturnTimedOut,
@@ -597,6 +602,7 @@ pub mod resume {
                 (Wait::Finished, vec![Action::ReturnTimedOut])
             }
             (Wait::Reap, Event::Reaped) => (Wait::Delete, vec![Action::DeleteJournal]),
+            (Wait::Reap, Event::ReapFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (Wait::Delete, Event::DeleteOk) => (Wait::Finished, vec![Action::ReturnJournal]),
             (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),

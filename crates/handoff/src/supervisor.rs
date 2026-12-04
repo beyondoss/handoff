@@ -349,12 +349,16 @@ impl Supervisor {
                         None => sk::resume::Event::ProbeTimedOut,
                     }
                 }
-                sk::resume::Action::ReapSuccessor => {
-                    if let Some(j) = journal.as_ref() {
-                        self.reap_successor(j);
+                sk::resume::Action::ReapSuccessor => match journal
+                    .as_ref()
+                    .map_or(Ok(()), |j| self.reap_successor(j))
+                {
+                    Ok(()) => sk::resume::Event::Reaped,
+                    Err(e) => {
+                        last_err = Some(e);
+                        sk::resume::Event::ReapFailed
                     }
-                    sk::resume::Event::Reaped
-                }
+                },
                 sk::resume::Action::DeleteJournal => {
                     let path = self
                         .journal_path
@@ -486,15 +490,28 @@ impl Supervisor {
     /// so the successor holds nothing and cannot become the incumbent.
     ///
     /// The journaled `(pid, start id)` must still name a live process, so a pid
-    /// that has since been reused is never signalled; with no start id (a
-    /// platform that cannot read one, or a 0.1.x journal) nothing is killed.
-    fn reap_successor(&self, j: &StateJournal) {
-        let (Some(pid), Some(start)) = (j.successor_pid, j.successor_start) else {
-            tracing::warn!("journal has no successor identity; leaving the successor alone");
-            return;
+    /// that has since been reused is never signalled. Where the identity cannot
+    /// be established (a platform that cannot read a start id, or a 0.1.x
+    /// journal) and the pid is alive, nothing is killed and this fails with
+    /// [`Error::OrphanedSuccessor`]: the journal is kept and the orphan named,
+    /// instead of silently leaving it to take the next handoff's flock.
+    fn reap_successor(&self, j: &StateJournal) -> Result<()> {
+        let Some(pid) = j.successor_pid else {
+            return Ok(());
         };
-        if pid == std::process::id() || process::start_id(pid) != Some(start) {
-            return; // gone, or the pid belongs to someone else now
+        if pid == std::process::id() {
+            return Ok(());
+        }
+        let Some(start) = j.successor_start.filter(|_| process::START_ID_SUPPORTED) else {
+            return if pid_alive(pid) {
+                tracing::error!(pid, "successor of a crashed handoff is alive and cannot be identified");
+                Err(Error::OrphanedSuccessor { pid })
+            } else {
+                Ok(())
+            };
+        };
+        if process::start_id(pid) != Some(start) {
+            return Ok(()); // gone, or the pid belongs to someone else now
         }
         tracing::warn!(pid, "killing the successor of a crashed handoff");
         let _ = nix::sys::signal::kill(
@@ -505,6 +522,7 @@ impl Supervisor {
         while process::start_id(pid) == Some(start) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
     }
 
     /// Run the Hello/HelloAck exchange where we are the supervisor: receive
@@ -1047,6 +1065,13 @@ impl Run<'_> {
             }
         }
     }
+}
+
+/// Does a process with this pid exist (it may be someone else's now)?
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the pid can be signalled.
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn make_socketpair() -> Result<(UnixStream, UnixStream)> {

@@ -56,7 +56,50 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// FreeBSD: `sysctl(KERN_PROC_PID)` returns the process's `kinfo_proc`, whose
+/// `ki_start` is its start time. (The other BSDs have an equivalent with a
+/// different struct and sysctl shape; until one is written there, they fail
+/// closed like any platform without a start id.)
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code)]
+mod imp {
+    pub const SUPPORTED: bool = true;
+
+    pub fn start_id(pid: u32) -> Option<u64> {
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid as libc::c_int,
+        ];
+        let mut info = std::mem::MaybeUninit::<libc::kinfo_proc>::zeroed();
+        let mut size = std::mem::size_of::<libc::kinfo_proc>();
+        // SAFETY: `mib` names four ints and `info` is a writable `kinfo_proc`
+        // of `size` bytes, so the kernel writes at most that many.
+        let r = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                info.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // A pid that does not exist returns no entry (size 0).
+        if r != 0 || size != std::mem::size_of::<libc::kinfo_proc>() {
+            return None;
+        }
+        // SAFETY: the kernel filled the whole struct (`size` matches).
+        let info = unsafe { info.assume_init() };
+        if info.ki_pid != pid as libc::pid_t {
+            return None;
+        }
+        Some(info.ki_start.tv_sec as u64 * 1_000_000 + info.ki_start.tv_usec as u64)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 mod imp {
     pub const SUPPORTED: bool = false;
 
@@ -65,7 +108,10 @@ mod imp {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+))]
 mod tests {
     use super::*;
 
