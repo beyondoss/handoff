@@ -1,0 +1,62 @@
+# Mutant table, executed by run.py (`mutant(id, props, file, old, new)`).
+# `old` must occur in `src/kernel/<file>`; every occurrence is replaced.
+
+mutant("M1", ["P1", "P3"], "incumbent.rs", """        a.push(Action::AcquireLock { retry: false });
+        s.wait = Wait::AbortAcquire;""", """        a.push(Action::CallResume);
+        s.wait = Wait::AbortResume { was_sealed: true };""")
+
+mutant("M2", ["P2"], "incumbent.rs", """            s.session.drained = true;
+            a.push(Action::Send(Message::Drained {""", """            s.session.drained = true;
+            a.push(Action::ReleaseLock);
+            s.lock = false;
+            a.push(Action::Send(Message::Drained {""")
+
+mutant("M4", ["P4"], "supervisor.rs", """        (Wait::ReadReady, Event::Timeout { .. }) => {
+            abort_after_begin(
+                &mut s,
+                &mut a,
+                "ready phase timed out waiting for Ready".to_string(),
+            );
+        }""", """        (Wait::ReadReady, Event::Timeout { .. }) => commit(&mut s, &mut a),""")
+
+mutant("M5", ["P5"], "supervisor.rs", """    a.push(Action::DisarmChild);
+    s.child_armed = false;""", """    a.push(Action::DisarmChild);
+    a.push(Action::KillChild);
+    s.child_armed = false;""")
+
+mutant("M6", ["P6"], "incumbent.rs", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
+            end(s, a, Outcome::Committed);""", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
+            abort(s, a);""")
+
+mutant("M7", ["P7"], "incumbent.rs", """            if s.session.active != Some(handoff_id) {
+                return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""", """            if s.session.active.is_none() {
+                return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""")
+
+mutant("M8", ["P8"], "supervisor.rs", """            a.push(Action::Journal(Phase::Draining));""", """            a.push(Action::Journal(Phase::Sealing));""")
+
+mutant("M9", ["P9", "P9b"], "incumbent.rs", """        (Wait::SealFailedResume, Event::ResumeOk) => {
+            s.session.drained = false;
+            s.session.active = None;""", """        (Wait::SealFailedResume, Event::ResumeOk) => {
+            s.session.active = None;""")
+
+mutant("M10", ["P10"], "supervisor.rs", """abort_and_clear(&mut s, &mut a, &reason, Done::Aborted(reason.clone()));""", """abort_and_clear(&mut s, &mut a, &reason, Done::Committed);""")
+
+mutant("M11", ["L1"], "incumbent.rs", """            if s.session.sealed {
+                fail(
+                    &mut s,""", """            if false {
+                fail(
+                    &mut s,""")
+
+mutant("M12", ["L2", "P10"], "supervisor.rs", """    abort_n(a, s.id, &reason);
+    a.push(Action::KillChild);
+    s.child_armed = false;
+    a.push(Action::Send(
+        Peer::O,""", """    abort_n(a, s.id, &reason);
+    s.child_armed = false;
+    a.push(Action::Send(
+        Peer::O,""")
+
+mutant("M13", ["L2b", "P5"], "supervisor.rs", """) if got == id => commit(&mut s, &mut a),""", """) if got == id => abort_after_begin(&mut s, &mut a, "x".to_string()),""")
+
+mutant("M14", ["L3", "P9", "P9b"], "incumbent.rs", """            s.session = Session::default();
+""", """""")

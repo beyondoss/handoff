@@ -27,7 +27,7 @@ pub const PROTO_MAX: ProtoVersion = 1;
 ///
 /// Distinct from [`crate::role::Role`] (which signals cold-start vs successor
 /// on the primitive side). `Side` is the protocol-level identity over the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {
     Incumbent,
     Successor,
@@ -56,14 +56,14 @@ impl std::fmt::Display for HandoffId {
 }
 
 /// Reserved space for future feature negotiation flags.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Capabilities {
     pub reserved: u64,
 }
 
 /// One control-channel message. Variants correspond 1:1 to the rows of the
 /// wire-protocol table in `ARCHITECTURE.md`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Message {
     /// Peer announces its identity and supported protocol range.
     Hello {

@@ -19,6 +19,7 @@ pub mod error;
 pub mod fd;
 pub mod frame;
 pub mod incumbent;
+pub mod kernel;
 pub mod lock;
 pub mod metrics;
 pub mod protocol;

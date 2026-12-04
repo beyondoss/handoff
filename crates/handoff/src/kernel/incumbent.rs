@@ -1,0 +1,404 @@
+//! O-side decisions: one supervisor session plus the `serve` loop's recovery.
+//!
+//! The shell (`crate::incumbent`) accepts a connection, runs the Hello
+//! exchange, then drives this kernel with frames and hook results. After a
+//! session ends the kernel also decides the cleanup `resume_after_abort`, the
+//! flock re-acquire, and whether `serve` keeps accepting or returns.
+
+use crate::crash::points;
+use crate::drainable::{DrainReport, SealReport};
+use crate::protocol::{HandoffId, Message, short_name};
+
+/// Why a session ended in error. Logged by the shell; `Io` and `Hook` mean
+/// the shell holds the underlying error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// A read, write, or the Hello exchange failed.
+    Io,
+    /// A consumer hook or a flock acquire failed.
+    Hook,
+    HandoffInProgress,
+    Unexpected(&'static str),
+    Protocol(&'static str),
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reason::Io => f.write_str("io failure on the control socket"),
+            Reason::Hook => f.write_str("consumer hook or flock acquire failed"),
+            Reason::HandoffInProgress => f.write_str("handoff already in progress"),
+            Reason::Unexpected(m) => write!(f, "unexpected message for current state: {m}"),
+            Reason::Protocol(m) => write!(f, "protocol violation: {m}"),
+        }
+    }
+}
+
+/// How one session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Outcome {
+    /// Commit received after seal: N is the writer, `serve` returns.
+    Committed,
+    /// Clean close without commit: keep accepting.
+    Closed,
+    /// Error: cleanup, then recovery if the flock was released.
+    Failed(Reason),
+}
+
+/// Per-supervisor-session handoff state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Session {
+    pub active: Option<HandoffId>,
+    pub sealed: bool,
+    /// `drain` returned Ok for the current handoff and no resume ran since.
+    pub drained: bool,
+}
+
+/// What the kernel is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wait {
+    /// Between sessions: waiting for `Connected` / `ConnectFailed`.
+    Idle,
+    /// Waiting for a frame (`Frame`, `Eof`, `ReadFailed`).
+    Frame,
+    Drain,
+    Seal,
+    /// After `SealFailed` was sent: waiting for the resume that follows it.
+    SealFailedResume,
+    AbortAcquire,
+    AbortResume {
+        was_sealed: bool,
+    },
+    CleanupResume(Outcome),
+    RecoverAcquire,
+    RecoverResume,
+    /// `serve` has returned.
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct State {
+    /// The shell holds the data-dir flock.
+    pub lock: bool,
+    pub session: Session,
+    pub wait: Wait,
+}
+
+impl State {
+    /// An incumbent that holds the flock and is accepting connections.
+    pub fn new() -> Self {
+        Self {
+            lock: true,
+            session: Session::default(),
+            wait: Wait::Idle,
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Event {
+    /// Accepted a connection and the Hello/HelloAck exchange succeeded.
+    Connected,
+    /// Accepted a connection but the Hello/HelloAck exchange failed.
+    ConnectFailed,
+    Frame(Message),
+    /// The supervisor closed the connection (EOF or reset).
+    Eof,
+    /// Any other read failure.
+    ReadFailed,
+    DrainOk(DrainReport),
+    DrainErr,
+    SealOk(SealReport),
+    /// `seal` failed; carries the error's display text.
+    SealErr(String),
+    ResumeOk,
+    ResumeErr,
+    AcquireOk,
+    AcquireErr,
+    /// A `Send` or `SendHeartbeat` action failed.
+    SendFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExitKind {
+    /// `serve` returns `Ok(())`: the handoff committed.
+    Committed,
+    /// `serve` returns the flock re-acquire error: O cannot resume.
+    LockLost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Read one frame. Result-yielding: `Frame`, `Eof` or `ReadFailed`.
+    ReadFrame,
+    /// Call `drainable.drain` with a budget of `budget_ms` from now, under
+    /// heartbeats. Result-yielding: `DrainOk` or `DrainErr`.
+    CallDrain { budget_ms: u64 },
+    /// Call `drainable.seal` under heartbeats. Result-yielding: `SealOk` or
+    /// `SealErr`.
+    CallSeal,
+    /// Call `drainable.resume_after_abort`. Result-yielding: `ResumeOk` or
+    /// `ResumeErr`.
+    CallResume,
+    /// Acquire the data-dir flock; `retry` waits up to `RESUME_FLOCK_TIMEOUT`
+    /// for a transient holder. Result-yielding: `AcquireOk` or `AcquireErr`.
+    AcquireLock { retry: bool },
+    /// Drop the flock.
+    ReleaseLock,
+    /// Write a frame. Failure yields `SendFailed`.
+    Send(Message),
+    /// Echo a heartbeat. Failure yields `SendFailed`.
+    SendHeartbeat,
+    /// Crash-injection point (test builds only).
+    Crash(&'static str),
+    /// Log that the session ended in error.
+    SessionError(Reason),
+    /// The session loop is over; the cleanup and recovery decisions follow.
+    EndSession(Outcome),
+    /// Drop the control stream.
+    CloseStream,
+    /// `serve` goes back to accepting.
+    NextSession,
+    /// `serve` returns.
+    Exit(ExitKind),
+}
+
+fn fail(s: &mut State, a: &mut Vec<Action>, r: Reason) {
+    end(s, a, Outcome::Failed(r));
+}
+
+/// `handle_session`'s tail: a drained-but-unsealed session that did not commit
+/// restarts the consumer's accept loop before the stream is dropped.
+fn end(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
+    a.push(Action::EndSession(o));
+    if o != Outcome::Committed && s.session.drained && !s.session.sealed {
+        a.push(Action::CallResume);
+        s.wait = Wait::CleanupResume(o);
+        return;
+    }
+    close(s, a, o);
+}
+
+/// `serve`'s decision after a session returns.
+fn close(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
+    a.push(Action::CloseStream);
+    match o {
+        Outcome::Committed => {
+            a.push(Action::Exit(ExitKind::Committed));
+            s.wait = Wait::Exited;
+        }
+        Outcome::Closed => {
+            a.push(Action::NextSession);
+            s.wait = Wait::Idle;
+        }
+        Outcome::Failed(r) => {
+            a.push(Action::SessionError(r));
+            if s.lock {
+                a.push(Action::NextSession);
+                s.wait = Wait::Idle;
+            } else {
+                a.push(Action::AcquireLock { retry: true });
+                s.wait = Wait::RecoverAcquire;
+            }
+        }
+    }
+}
+
+fn read(s: &mut State, a: &mut Vec<Action>) {
+    a.push(Action::ReadFrame);
+    s.wait = Wait::Frame;
+}
+
+fn frame(s: &mut State, a: &mut Vec<Action>, m: Message) {
+    match m {
+        Message::PrepareHandoff {
+            handoff_id,
+            deadline_ms,
+            drain_grace_ms,
+            ..
+        } => {
+            if let Some(existing) = s.session.active
+                && existing != handoff_id
+            {
+                return fail(s, a, Reason::HandoffInProgress);
+            }
+            s.session.active = Some(handoff_id);
+            a.push(Action::CallDrain {
+                budget_ms: drain_grace_ms.min(deadline_ms),
+            });
+            s.wait = Wait::Drain;
+        }
+        Message::SealRequest { handoff_id } => {
+            if s.session.active != Some(handoff_id) {
+                return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));
+            }
+            a.push(Action::CallSeal);
+            s.wait = Wait::Seal;
+        }
+        Message::Commit { handoff_id } => {
+            if s.session.active != Some(handoff_id) {
+                return fail(s, a, Reason::Unexpected("Commit for unknown id"));
+            }
+            if !s.session.sealed {
+                return fail(s, a, Reason::Protocol("Commit before SealComplete"));
+            }
+            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
+            end(s, a, Outcome::Committed);
+        }
+        Message::ResumeAfterAbort { handoff_id } => {
+            if s.session.active != Some(handoff_id) {
+                return fail(s, a, Reason::Unexpected("Resume for unknown id"));
+            }
+            abort(s, a);
+        }
+        Message::Abort { handoff_id, .. } => {
+            if s.session.active != Some(handoff_id) {
+                return fail(s, a, Reason::Unexpected("Abort for unknown id"));
+            }
+            abort(s, a);
+        }
+        Message::Heartbeat { .. } => {
+            a.push(Action::SendHeartbeat);
+            read(s, a);
+        }
+        other => fail(s, a, Reason::Unexpected(short_name(&other))),
+    }
+}
+
+/// `Abort` and `ResumeAfterAbort` for the active id. Sealed: re-acquire the
+/// flock first, then resume, so a failed acquire leaves the single resume to
+/// the recovery path. Drained only: resume. Neither: just clear the id.
+fn abort(s: &mut State, a: &mut Vec<Action>) {
+    if s.session.sealed {
+        a.push(Action::AcquireLock { retry: false });
+        s.wait = Wait::AbortAcquire;
+    } else if s.session.drained {
+        a.push(Action::CallResume);
+        s.wait = Wait::AbortResume { was_sealed: false };
+    } else {
+        s.session.active = None;
+        read(s, a);
+    }
+}
+
+/// The one function O's decisions go through.
+pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
+    let mut a = Vec::new();
+    match (s.wait, ev) {
+        (Wait::Idle, Event::Connected) => {
+            s.session = Session::default();
+            read(&mut s, &mut a);
+        }
+        (Wait::Idle, Event::ConnectFailed) => {
+            s.session = Session::default();
+            fail(&mut s, &mut a, Reason::Io);
+        }
+
+        (Wait::Frame, Event::Frame(m)) => frame(&mut s, &mut a, m),
+        (Wait::Frame, Event::Eof) => {
+            // Supervisor gone. Sealed: surface as an error so recovery
+            // re-acquires the flock. Otherwise the cleanup resumes a drain.
+            if s.session.sealed {
+                fail(
+                    &mut s,
+                    &mut a,
+                    Reason::Protocol("supervisor disconnected after seal; resuming"),
+                );
+            } else {
+                end(&mut s, &mut a, Outcome::Closed);
+            }
+        }
+        (Wait::Frame, Event::ReadFailed) => fail(&mut s, &mut a, Reason::Io),
+
+        (Wait::Drain, Event::DrainOk(r)) => {
+            s.session.drained = true;
+            a.push(Action::Send(Message::Drained {
+                open_conns_remaining: r.open_conns_remaining,
+                accept_closed: r.accept_closed,
+            }));
+            a.push(Action::Crash(points::O_AFTER_DRAINED_SENT));
+            read(&mut s, &mut a);
+        }
+        (Wait::Drain, Event::DrainErr) => fail(&mut s, &mut a, Reason::Hook),
+
+        (Wait::Seal, Event::SealOk(r)) => {
+            let id = s.session.active.expect("seal runs only for an active id");
+            // Release the flock the moment seal succeeds: N acquires it next.
+            a.push(Action::ReleaseLock);
+            s.lock = false;
+            s.session.sealed = true;
+            a.push(Action::Crash(points::O_AFTER_SEAL_FLOCK_RELEASED));
+            a.push(Action::Send(Message::SealComplete {
+                handoff_id: id,
+                last_revision_per_shard: r.last_revision_per_shard,
+                data_dir_fingerprint: r.data_dir_fingerprint,
+            }));
+            a.push(Action::Crash(points::O_AFTER_SEAL_COMPLETE_SENT));
+            read(&mut s, &mut a);
+        }
+        (Wait::Seal, Event::SealErr(error)) => {
+            let id = s.session.active.expect("seal runs only for an active id");
+            // The flock is still held. Tell S, then restart the accept loop.
+            a.push(Action::Send(Message::SealFailed {
+                handoff_id: id,
+                error,
+                partial_state: String::new(),
+            }));
+            a.push(Action::CallResume);
+            s.wait = Wait::SealFailedResume;
+        }
+        (Wait::SealFailedResume, Event::ResumeOk) => {
+            s.session.drained = false;
+            s.session.active = None;
+            read(&mut s, &mut a);
+        }
+        (Wait::SealFailedResume, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+
+        (Wait::AbortAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::CallResume);
+            s.wait = Wait::AbortResume { was_sealed: true };
+        }
+        (Wait::AbortAcquire, Event::AcquireErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortResume { was_sealed }, Event::ResumeOk) => {
+            if was_sealed {
+                s.session.sealed = false;
+            }
+            s.session.drained = false;
+            s.session.active = None;
+            read(&mut s, &mut a);
+        }
+        (Wait::AbortResume { .. }, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+
+        // The cleanup resume's result is logged, never acted on.
+        (Wait::CleanupResume(o), Event::ResumeOk | Event::ResumeErr) => close(&mut s, &mut a, o),
+
+        (Wait::RecoverAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::CallResume);
+            s.wait = Wait::RecoverResume;
+        }
+        (Wait::RecoverAcquire, Event::AcquireErr) => {
+            a.push(Action::Exit(ExitKind::LockLost));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverResume, Event::ResumeOk | Event::ResumeErr) => {
+            a.push(Action::NextSession);
+            s.wait = Wait::Idle;
+        }
+
+        // A write failed. The state already reflects everything the batch
+        // did before the failing action, exactly as at a `?`.
+        (Wait::Frame | Wait::Seal | Wait::SealFailedResume | Wait::Drain, Event::SendFailed) => {
+            fail(&mut s, &mut a, Reason::Io)
+        }
+        (w, e) => unreachable!("incumbent kernel: event {e:?} while waiting for {w:?}"),
+    }
+    (s, a)
+}
