@@ -20,8 +20,17 @@ pub type ProtoVersion = u16;
 
 /// Minimum version this build can speak.
 pub const PROTO_MIN: ProtoVersion = 1;
-/// Maximum version this build can speak. Equal to `PROTO_MIN` until we ship a v2.
-pub const PROTO_MAX: ProtoVersion = 1;
+/// Maximum version this build can speak.
+///
+/// Version 2 adds [`Message::Resumed`] / [`Message::ResumeFailed`] (the
+/// incumbent's answer to `ResumeAfterAbort`). Every message new in a version is
+/// sent only on a link that negotiated that version, so a peer that stops at 1
+/// (0.1.x) never sees a frame it cannot decode; see [`PROTO_ACKS`].
+pub const PROTO_MAX: ProtoVersion = 2;
+/// First version on which the incumbent answers `ResumeAfterAbort` / `Abort`
+/// with `Resumed` or `ResumeFailed`. On version 1 it does not, and the
+/// supervisor does not wait for an answer.
+pub const PROTO_ACKS: ProtoVersion = 2;
 
 /// The role a peer announces in `Hello`.
 ///
@@ -134,6 +143,15 @@ pub enum Message {
     /// Liveness heartbeat. Each side emits one every second during a handoff;
     /// a 5s gap is treated as peer-died.
     Heartbeat { ts_ms: u64 },
+    /// O tells S its `resume_after_abort` succeeded and it is serving again.
+    /// Version 2 and later; the answer to `ResumeAfterAbort` / `Abort`.
+    Resumed { handoff_id: HandoffId },
+    /// O tells S its `resume_after_abort` failed. O exits right after sending
+    /// this: a resume that failed leaves it unable to serve. Version 2 and later.
+    ResumeFailed {
+        handoff_id: HandoffId,
+        error: String,
+    },
 }
 
 /// Short, stable name for a [`Message`] variant. Used in error messages
@@ -156,6 +174,8 @@ pub fn short_name(msg: &Message) -> &'static str {
         Message::Abort { .. } => "Abort",
         Message::ResumeAfterAbort { .. } => "ResumeAfterAbort",
         Message::Heartbeat { .. } => "Heartbeat",
+        Message::Resumed { .. } => "Resumed",
+        Message::ResumeFailed { .. } => "ResumeFailed",
     }
 }
 

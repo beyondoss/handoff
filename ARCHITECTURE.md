@@ -561,8 +561,8 @@ The numbered list is the original statement of the invariants; the table below i
 | P6 | committed-is-terminal: O never resumes writing after receiving `Commit` | model `P6 committed-is-terminal`; integration `crash_matrix::incumbent_crashes_after_commit_recv` | holds |
 | P7 | id-fencing: a frame with a foreign handoff id does not have its own effect | model `P7 id-fencing` (stale-id config); integration `protocol_violations`, `concurrent_handoff`, `successor_wire` | holds (N's `Abort` was the one frame that ignored the id; it now fails N with a protocol error, like a `Begin` with a foreign id) |
 | P8 | journal-truthful: the journal never shows a phase later than S has acknowledged | model `P8 journal-truthful`; integration `crash_matrix` journal-phase asserts | holds |
-| P9 | no-double-resume: `resume_after_abort` is called at most once per abort | model `P9 no-double-resume`; refinement `P9b` (never again after a successful resume) | **red** for P9, holds for P9b: when seal fails and the first resume call also fails, the session cleanup calls resume a second time (a retry, not a repeat of a success) |
-| P10 | reported-state-true: `committed: true` => N serves; `committed: false` => O serves (or O is dead and nothing serves), judged at quiescence unless a process crashes after S's decision | model `P10 reported-state-true` | **red**: `ResumeAfterAbort` has no ack, so S reports `committed: false` while O's resume hook failed; N can die between writing `Ready` and S reading it, and S commits a dead N; and in the retry config the first handoff's orphaned N serves while the second handoff reports `committed: false` |
+| P9 | no-double-resume: `resume_after_abort` is called at most once per abort, whether it succeeds or fails (a failed hook is not retried by the library) | model `P9 no-double-resume`; refinement `P9b` (never again after a successful resume); integration `resume_ack::failed_seal_and_failed_resume_call_resume_once` | holds: a failed resume is terminal for O (`serve` returns `Error::ResumeFailed`), so the session cleanup that used to call it a second time never runs |
+| P10 | reported-state-true: `committed: true` => N serves; `committed: false` => O serves (or O is dead and nothing serves), judged at quiescence unless a process crashes after S's decision | model `P10 reported-state-true`; integration `crash_matrix::successor_crashes_before_ready_and_o_cannot_resume` | **red**: N can die between writing `Ready` and S reading it, and S commits a dead N; and in the retry config the first handoff's orphaned N serves while the second handoff reports `committed: false`. (The ack on `ResumeAfterAbort` is in: S now returns `Error::ResumeFailed` instead of `committed: false` over an O whose resume failed. P10 accepts "O is dead and nothing serves", so the ack is checked by the kernel unit tests and the integration test, not by a P10 mutant.) |
 
 *Liveness / convergence* (checked as "every quiescent state satisfies": no process step, timeout, S start or S restart is enabled):
 
@@ -587,7 +587,7 @@ Every property has a kernel mutant that turns it red. The sweep is `mise run tes
 | P6 | M6: `Commit` handled as `Abort` |
 | P7 | M7: `SealRequest` id check weakened to "any active id" (stale-`SealRequest` config); M7b: N's `Abort` id check removed (stale-`Abort` config) |
 | P8 | M8: `Journal(Draining)` written as `Journal(Sealing)` |
-| P9, P9b | M9: resume after `SealFailed` leaves `drained` set, so cleanup resumes again |
+| P9, P9b | M9: resume after `SealFailed` leaves `drained` set, so cleanup resumes again; M9b: a failed resume after `SealFailed` ends the session instead of ending O, so the cleanup resumes again |
 | P10 | M10: `SealFailed` reported as committed (stale-id configs, where P10 is otherwise green) |
 | L1 | M11: EOF while sealed treated as a clean close, no flock re-acquire (`fair-ready-gap-safe` config) |
 | L2 (P10) | M12: post-`Begin` abort does not kill N |

@@ -26,7 +26,7 @@ mutant("M5", ["P5"], "supervisor.rs", """    a.push(Action::DisarmChild);
 
 mutant("M6", ["P6"], "incumbent.rs", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
             end(s, a, Outcome::Committed);""", """            a.push(Action::Crash(points::O_AFTER_COMMIT_RECV));
-            abort(s, a);""")
+            abort(s, a, handoff_id);""")
 
 mutant("M7", ["P7"], "incumbent.rs", """            if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("SealRequest for unknown id"));""", """            if s.session.active.is_none() {
@@ -40,6 +40,8 @@ mutant("M9", ["P9", "P9b"], "incumbent.rs", """        (Wait::SealFailedResume, 
             s.session.drained = false;
             s.session.active = None;""", """        (Wait::SealFailedResume, Event::ResumeOk) => {
             s.session.active = None;""")
+
+mutant("M9b", ["P9"], "incumbent.rs", """        (Wait::SealFailedResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),""", """        (Wait::SealFailedResume, Event::ResumeErr(_)) => fail(&mut s, &mut a, Reason::Hook),""")
 
 mutant("M10", ["P10"], "supervisor.rs", """abort_and_clear(&mut s, &mut a, &reason, Done::Aborted(reason.clone()));""", """abort_and_clear(&mut s, &mut a, &reason, Done::Committed);""")
 

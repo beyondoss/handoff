@@ -7,7 +7,7 @@
 
 use crate::crash::points;
 use crate::drainable::{DrainReport, SealReport};
-use crate::protocol::{HandoffId, Message, short_name};
+use crate::protocol::{HandoffId, Message, PROTO_ACKS, ProtoVersion, short_name};
 
 /// Why a session ended in error. Logged by the shell; `Io` and `Hook` mean
 /// the shell holds the underlying error.
@@ -52,6 +52,9 @@ pub struct Session {
     pub sealed: bool,
     /// `drain` returned Ok for the current handoff and no resume ran since.
     pub drained: bool,
+    /// The protocol version negotiated on this connection. Frames new in a
+    /// version are sent only at or above it.
+    pub proto: ProtoVersion,
 }
 
 /// What the kernel is waiting for.
@@ -103,8 +106,11 @@ impl Default for State {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
-    /// Accepted a connection and the Hello/HelloAck exchange succeeded.
-    Connected,
+    /// Accepted a connection and the Hello/HelloAck exchange succeeded, at
+    /// protocol version `proto`.
+    Connected {
+        proto: ProtoVersion,
+    },
     /// Accepted a connection but the Hello/HelloAck exchange failed.
     ConnectFailed,
     Frame(Message),
@@ -118,7 +124,8 @@ pub enum Event {
     /// `seal` failed; carries the error's display text.
     SealErr(String),
     ResumeOk,
-    ResumeErr,
+    /// `resume_after_abort` failed; carries the error's display text.
+    ResumeErr(String),
     AcquireOk,
     AcquireErr,
     /// A `Send` or `SendHeartbeat` action failed.
@@ -131,6 +138,9 @@ pub enum ExitKind {
     Committed,
     /// `serve` returns the flock re-acquire error: O cannot resume.
     LockLost,
+    /// `serve` returns the resume failure. A `resume_after_abort` that failed
+    /// is terminal: O's writer state is unknown, so it must not keep serving.
+    ResumeFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,6 +163,8 @@ pub enum Action {
     ReleaseLock,
     /// Write a frame. Failure yields `SendFailed`.
     Send(Message),
+    /// Write a frame; a failure is ignored (O is exiting).
+    SendBestEffort(Message),
     /// Echo a heartbeat. Failure yields `SendFailed`.
     SendHeartbeat,
     /// Crash-injection point (test builds only).
@@ -210,6 +222,32 @@ fn close(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
     }
 }
 
+/// A `resume_after_abort` that failed ends O: its writer state is unknown, so
+/// it neither retries (P9: at most one resume per abort) nor keeps serving.
+/// `ack` is the handoff to tell S about, on a connection that has one.
+fn resume_failed(s: &mut State, a: &mut Vec<Action>, error: String, ack: Option<HandoffId>) {
+    if let Some(handoff_id) = ack
+        && s.session.proto >= PROTO_ACKS
+    {
+        a.push(Action::SendBestEffort(Message::ResumeFailed {
+            handoff_id,
+            error,
+        }));
+    }
+    a.push(Action::SessionError(Reason::Hook));
+    a.push(Action::CloseStream);
+    a.push(Action::Exit(ExitKind::ResumeFailed));
+    s.wait = Wait::Exited;
+}
+
+/// O has resumed: tell S (on a connection that answers) and read on.
+fn resumed(s: &mut State, a: &mut Vec<Action>, handoff_id: HandoffId) {
+    if s.session.proto >= PROTO_ACKS {
+        a.push(Action::Send(Message::Resumed { handoff_id }));
+    }
+    read(s, a);
+}
+
 fn read(s: &mut State, a: &mut Vec<Action>) {
     a.push(Action::ReadFrame);
     s.wait = Wait::Frame;
@@ -255,13 +293,13 @@ fn frame(s: &mut State, a: &mut Vec<Action>, m: Message) {
             if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("Resume for unknown id"));
             }
-            abort(s, a);
+            abort(s, a, handoff_id);
         }
         Message::Abort { handoff_id, .. } => {
             if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("Abort for unknown id"));
             }
-            abort(s, a);
+            abort(s, a, handoff_id);
         }
         Message::Heartbeat { .. } => {
             a.push(Action::SendHeartbeat);
@@ -273,8 +311,9 @@ fn frame(s: &mut State, a: &mut Vec<Action>, m: Message) {
 
 /// `Abort` and `ResumeAfterAbort` for the active id. Sealed: re-acquire the
 /// flock first, then resume, so a failed acquire leaves the single resume to
-/// the recovery path. Drained only: resume. Neither: just clear the id.
-fn abort(s: &mut State, a: &mut Vec<Action>) {
+/// the recovery path. Drained only: resume. Neither: nothing to resume, O is
+/// already serving. All three answer `Resumed` where the connection does.
+fn abort(s: &mut State, a: &mut Vec<Action>, id: HandoffId) {
     if s.session.sealed {
         a.push(Action::AcquireLock { retry: false });
         s.wait = Wait::AbortAcquire;
@@ -283,7 +322,7 @@ fn abort(s: &mut State, a: &mut Vec<Action>) {
         s.wait = Wait::AbortResume { was_sealed: false };
     } else {
         s.session.active = None;
-        read(s, a);
+        resumed(s, a, id);
     }
 }
 
@@ -291,8 +330,11 @@ fn abort(s: &mut State, a: &mut Vec<Action>) {
 pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
     let mut a = Vec::new();
     match (s.wait, ev) {
-        (Wait::Idle, Event::Connected) => {
-            s.session = Session::default();
+        (Wait::Idle, Event::Connected { proto }) => {
+            s.session = Session {
+                proto,
+                ..Session::default()
+            };
             read(&mut s, &mut a);
         }
         (Wait::Idle, Event::ConnectFailed) => {
@@ -358,7 +400,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             s.session.active = None;
             read(&mut s, &mut a);
         }
-        (Wait::SealFailedResume, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::SealFailedResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
         (Wait::AbortAcquire, Event::AcquireOk) => {
             s.lock = true;
@@ -370,14 +412,18 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             if was_sealed {
                 s.session.sealed = false;
             }
+            let id = s.session.active.expect("an abort resumes an active id");
             s.session.drained = false;
             s.session.active = None;
-            read(&mut s, &mut a);
+            resumed(&mut s, &mut a, id);
         }
-        (Wait::AbortResume { .. }, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortResume { .. }, Event::ResumeErr(e)) => {
+            let id = s.session.active;
+            resume_failed(&mut s, &mut a, e, id)
+        }
 
-        // The cleanup resume's result is logged, never acted on.
-        (Wait::CleanupResume(o), Event::ResumeOk | Event::ResumeErr) => close(&mut s, &mut a, o),
+        (Wait::CleanupResume(o), Event::ResumeOk) => close(&mut s, &mut a, o),
+        (Wait::CleanupResume(_), Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
         (Wait::RecoverAcquire, Event::AcquireOk) => {
             s.lock = true;
@@ -388,10 +434,11 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             a.push(Action::Exit(ExitKind::LockLost));
             s.wait = Wait::Exited;
         }
-        (Wait::RecoverResume, Event::ResumeOk | Event::ResumeErr) => {
+        (Wait::RecoverResume, Event::ResumeOk) => {
             a.push(Action::NextSession);
             s.wait = Wait::Idle;
         }
+        (Wait::RecoverResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
         // A write failed. The state already reflects everything the batch
         // did before the failing action, exactly as at a `?`.

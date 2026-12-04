@@ -6,7 +6,7 @@
 
 use crate::crash::points;
 use crate::error::Error;
-use crate::protocol::{HandoffId, Message, short_name};
+use crate::protocol::{HandoffId, Message, PROTO_ACKS, ProtoVersion, short_name};
 use crate::state::Phase;
 
 /// Which peer an action addresses.
@@ -25,6 +25,8 @@ pub enum Awaiting {
     Drained,
     SealComplete,
     Ready,
+    /// O's `Resumed` / `ResumeFailed` after `ResumeAfterAbort`.
+    Resumed,
 }
 
 /// Why `perform_handoff` returns `Err`. The shell maps each to an `Error`.
@@ -42,6 +44,8 @@ pub enum Failure {
 pub enum Done {
     Committed,
     Aborted(String),
+    /// The abort was sent and O answered that its resume failed.
+    ResumeFailed(String),
     Err(Failure),
 }
 
@@ -84,8 +88,10 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
-    /// ConnectO or HelloN succeeded.
-    Done,
+    /// ConnectO or HelloN succeeded; the link speaks `proto`.
+    Done {
+        proto: ProtoVersion,
+    },
     Spawned,
     /// ConnectO, SpawnN or HelloN failed.
     StepFailed,
@@ -110,8 +116,12 @@ pub enum Wait {
     ReadSeal,
     /// `Begin` was sent (or its send failed) and `Ready` is being awaited.
     ReadReady,
-    /// The abort tail: `ResumeAfterAbort` to O, journal, clear.
+    /// The abort tail on a link without acks: `ResumeAfterAbort` to O,
+    /// journal, clear.
     AbortTail,
+    /// The abort tail where O answers: `ResumeAfterAbort` sent, `Resumed` or
+    /// `ResumeFailed` awaited. Carries the abort reason.
+    ReadResumed(String),
     Finished,
 }
 
@@ -121,6 +131,9 @@ pub struct State {
     pub id: HandoffId,
     /// N is spawned and the guard has not yet been killed or disarmed.
     pub child_armed: bool,
+    /// The protocol version negotiated with O and with N.
+    pub o_proto: ProtoVersion,
+    pub n_proto: ProtoVersion,
 }
 
 pub fn start(id: HandoffId) -> (State, Vec<Action>) {
@@ -129,6 +142,8 @@ pub fn start(id: HandoffId) -> (State, Vec<Action>) {
             wait: Wait::Connect,
             id,
             child_armed: false,
+            o_proto: 0,
+            n_proto: 0,
         },
         vec![Action::ConnectO],
     )
@@ -165,7 +180,10 @@ fn abort_and_clear(s: &mut State, a: &mut Vec<Action>, reason: &str, done: Done)
     s.wait = Wait::Finished;
 }
 
-/// Roll back after `Begin`: abort and kill N, tell O to resume.
+/// Roll back after `Begin`: abort and kill N, tell O to resume. Where O
+/// answers (`PROTO_ACKS`), the handoff is over only when it has: `Resumed`
+/// ends it `Aborted`, `ResumeFailed` ends it in that error, so `committed:
+/// false` is never reported over an O that cannot serve.
 fn abort_after_begin(s: &mut State, a: &mut Vec<Action>, reason: String) {
     abort_n(a, s.id, &reason);
     a.push(Action::KillChild);
@@ -175,9 +193,17 @@ fn abort_after_begin(s: &mut State, a: &mut Vec<Action>, reason: String) {
         Message::ResumeAfterAbort { handoff_id: s.id },
     ));
     a.push(Action::Journal(Phase::ResumingAfterAbort));
-    a.push(Action::JournalClear);
-    a.push(Action::Return(Done::Aborted(reason)));
-    s.wait = Wait::AbortTail;
+    if s.o_proto >= PROTO_ACKS {
+        a.push(Action::Read {
+            peer: Peer::O,
+            awaiting: Awaiting::Resumed,
+        });
+        s.wait = Wait::ReadResumed(reason);
+    } else {
+        a.push(Action::JournalClear);
+        a.push(Action::Return(Done::Aborted(reason)));
+        s.wait = Wait::AbortTail;
+    }
 }
 
 fn commit(s: &mut State, a: &mut Vec<Action>) {
@@ -205,7 +231,8 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
     let mut a = Vec::new();
     let id = s.id;
     match (s.wait.clone(), ev) {
-        (Wait::Connect, Event::Done) => {
+        (Wait::Connect, Event::Done { proto }) => {
+            s.o_proto = proto;
             a.push(Action::Crash(points::S_AFTER_O_HELLO));
             a.push(Action::SpawnN);
             s.wait = Wait::Spawn;
@@ -219,7 +246,8 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         (Wait::Connect | Wait::Spawn | Wait::HelloN, Event::StepFailed) => {
             die(&mut s, &mut a, Failure::Io)
         }
-        (Wait::HelloN, Event::Done) => {
+        (Wait::HelloN, Event::Done { proto }) => {
+            s.n_proto = proto;
             a.push(Action::Crash(points::S_AFTER_N_HELLO));
             a.push(Action::Journal(Phase::Negotiating));
             a.push(Action::SendPrepare);
@@ -342,6 +370,47 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             s.wait = Wait::Finished;
         }
 
+        // The abort tail where O answers.
+        (Wait::ReadResumed(_), Event::Recv(m)) if is_progress(&m) => a.push(Action::ReadMore),
+        (
+            Wait::ReadResumed(reason),
+            Event::Recv(Message::Resumed {
+                handoff_id: got, ..
+            }),
+        ) if got == id => {
+            a.push(Action::JournalClear);
+            a.push(Action::Return(Done::Aborted(reason)));
+            s.wait = Wait::Finished;
+        }
+        (
+            Wait::ReadResumed(_),
+            Event::Recv(Message::ResumeFailed {
+                handoff_id: got,
+                error,
+            }),
+        ) if got == id => {
+            a.push(Action::JournalClear);
+            a.push(Action::Return(Done::ResumeFailed(error)));
+            s.wait = Wait::Finished;
+        }
+        (Wait::ReadResumed(_), Event::Recv(other)) => {
+            a.push(Action::Return(Done::Err(Failure::Unexpected(short_name(
+                &other,
+            )))));
+            s.wait = Wait::Finished;
+        }
+        (Wait::ReadResumed(_), Event::Timeout { .. }) => {
+            a.push(Action::Return(Done::Err(Failure::Timeout("Resumed"))));
+            s.wait = Wait::Finished;
+        }
+        (
+            Wait::ReadResumed(_),
+            Event::ReadFailed(_) | Event::SendFailed(_) | Event::JournalFailed,
+        ) => {
+            a.push(Action::Return(Done::Err(Failure::Io)));
+            s.wait = Wait::Finished;
+        }
+
         // Any read, write or journal failure before `Begin` ends the handoff.
         (
             Wait::ReadDrained | Wait::ReadSeal | Wait::ReadReady,
@@ -404,5 +473,61 @@ pub mod resume {
             (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn awaiting_ready(o_proto: ProtoVersion) -> State {
+        State {
+            wait: Wait::ReadReady,
+            id: HandoffId::new(),
+            child_armed: true,
+            o_proto,
+            n_proto: PROTO_ACKS,
+        }
+    }
+
+    /// 0.1.x never answers `ResumeAfterAbort`: on a version-1 link the abort
+    /// ends at once, exactly as it did before the answer existed.
+    #[test]
+    fn abort_on_a_version_one_link_does_not_wait_for_an_ack() {
+        let (s, a) = step(awaiting_ready(1), Event::Timeout { wall_clock: true });
+        assert_eq!(s.wait, Wait::AbortTail);
+        assert!(
+            a.iter()
+                .any(|x| matches!(x, Action::Return(Done::Aborted(_))))
+        );
+        assert!(!a.iter().any(|x| matches!(x, Action::Read { .. })));
+    }
+
+    #[test]
+    fn abort_on_a_version_two_link_waits_for_the_answer() {
+        let (s, a) = step(awaiting_ready(2), Event::Timeout { wall_clock: true });
+        assert!(matches!(s.wait, Wait::ReadResumed(_)));
+        assert!(!a.iter().any(|x| matches!(x, Action::Return(_))));
+        assert!(matches!(
+            a.last(),
+            Some(Action::Read {
+                peer: Peer::O,
+                awaiting: Awaiting::Resumed
+            })
+        ));
+        let id = s.id;
+        let (_, a) = step(
+            s.clone(),
+            Event::Recv(Message::ResumeFailed {
+                handoff_id: id,
+                error: "boom".into(),
+            }),
+        );
+        assert!(a.contains(&Action::Return(Done::ResumeFailed("boom".into()))));
+        let (_, a) = step(s, Event::Recv(Message::Resumed { handoff_id: id }));
+        assert!(
+            a.iter()
+                .any(|x| matches!(x, Action::Return(Done::Aborted(_))))
+        );
     }
 }

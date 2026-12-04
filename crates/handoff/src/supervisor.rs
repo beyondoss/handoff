@@ -568,7 +568,7 @@ impl Run<'_> {
 
     /// Hello/HelloAck with N. Verify the child's announced PID matches the
     /// one we spawned.
-    fn hello_n(&mut self) -> Result<()> {
+    fn hello_n(&mut self) -> Result<ProtoVersion> {
         let pid = self.successor_pid;
         let id = self.handoff_id;
         let link = self.n.as_mut().expect("BUG: HelloN before SpawnN");
@@ -580,7 +580,7 @@ impl Run<'_> {
             Side::Successor,
             Some(pid),
         )?;
-        Ok(())
+        Ok(link.chosen)
     }
 
     fn journal(&self, phase: Phase) -> Result<()> {
@@ -646,6 +646,10 @@ impl Run<'_> {
                 Instant::now()
                     + (remaining_until(self.total_deadline_at) + WIRE_SLACK).max(MIN_READ_TIMEOUT)
             }
+            // The abort may be past the overall deadline already, and the
+            // resume hook is the consumer's: it gets a full budget (O keeps
+            // the liveness clock fresh with heartbeats while it runs).
+            sk::Awaiting::Resumed => Instant::now() + self.spec.deadline + WIRE_SLACK,
         };
     }
 
@@ -702,8 +706,9 @@ impl Run<'_> {
             let event: Option<sk::Event> = match action {
                 sk::Action::ConnectO => match self.connect_o() {
                     Ok(link) => {
+                        let proto = link.chosen;
                         self.o = Some(link);
-                        Some(sk::Event::Done)
+                        Some(sk::Event::Done { proto })
                     }
                     Err(e) => self.step_failed(e),
                 },
@@ -712,7 +717,7 @@ impl Run<'_> {
                     Err(e) => self.step_failed(e),
                 },
                 sk::Action::HelloN => match self.hello_n() {
-                    Ok(()) => Some(sk::Event::Done),
+                    Ok(proto) => Some(sk::Event::Done { proto }),
                     Err(e) => self.step_failed(e),
                 },
                 sk::Action::Journal(phase) => match self.journal(phase) {
@@ -813,6 +818,14 @@ impl Run<'_> {
                                 abort_reason: Some(reason),
                                 child: None,
                             })
+                        }
+                        sk::Done::ResumeFailed(error) => {
+                            tracing::error!(
+                                target: events::ABORT,
+                                handoff_id = %self.handoff_id, error,
+                                "handoff aborted but the incumbent could not resume"
+                            );
+                            Err(Error::ResumeFailed(error))
                         }
                         sk::Done::Err(f) => Err(match f {
                             sk::Failure::Io => self

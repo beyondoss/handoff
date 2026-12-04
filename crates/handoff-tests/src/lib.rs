@@ -140,6 +140,7 @@ impl Fixture {
             fixture: self,
             crash_at: None,
             seal_fails: false,
+            resume_fails: false,
             seal_delay_ms: 0,
             drain_delay_ms: 0,
         }
@@ -265,6 +266,7 @@ pub struct PrimitiveBuilder<'a> {
     fixture: &'a Fixture,
     crash_at: Option<&'static str>,
     seal_fails: bool,
+    resume_fails: bool,
     seal_delay_ms: u64,
     drain_delay_ms: u64,
 }
@@ -281,6 +283,13 @@ impl PrimitiveBuilder<'_> {
     /// next request. Resets after firing once.
     pub fn seal_fails_once(mut self) -> Self {
         self.seal_fails = true;
+        self
+    }
+
+    /// Configure the test drainable to return `Err` from every
+    /// `resume_after_abort`.
+    pub fn resume_fails(mut self) -> Self {
+        self.resume_fails = true;
         self
     }
 
@@ -313,6 +322,10 @@ impl PrimitiveBuilder<'_> {
             .env(
                 "HANDOFF_SEAL_FAILS_ONCE",
                 if self.seal_fails { "1" } else { "0" },
+            )
+            .env(
+                "HANDOFF_RESUME_FAILS",
+                if self.resume_fails { "1" } else { "0" },
             )
             .env("HANDOFF_SEAL_DELAY_MS", self.seal_delay_ms.to_string())
             .env("HANDOFF_DRAIN_DELAY_MS", self.drain_delay_ms.to_string())

@@ -28,8 +28,12 @@ pub fn connect_with_retry(path: &Path) -> UnixStream {
 pub struct MockState {
     pub drained: bool,
     pub sealed: bool,
+    /// Successful `resume_after_abort` calls.
     pub resumed: u32,
+    /// Every `resume_after_abort` call, failed or not.
+    pub resume_calls: u32,
     pub seal_should_fail: bool,
+    pub resume_should_fail: bool,
 }
 
 /// `Drainable` implementation backed by a shared `Mutex<MockState>` so tests
@@ -63,6 +67,10 @@ impl Drainable for MockDrainable {
 
     fn resume_after_abort(&self) -> handoff::Result<()> {
         let mut s = self.state.lock().unwrap();
+        s.resume_calls += 1;
+        if s.resume_should_fail {
+            return Err(handoff::Error::Protocol("mock resume failure".into()));
+        }
         s.resumed += 1;
         s.sealed = false;
         Ok(())

@@ -660,6 +660,43 @@ fn successor_crashes_before_ready() {
     assert!(fx.marker_exists("supervisor-aborted"));
 }
 
+/// N crashes before `Ready`, S aborts and tells O to resume, and O's
+/// `resume_after_abort` fails. O cannot serve, so it exits (fail closed) and
+/// tells S: the handoff ends in an error naming the failed resume, never in
+/// `committed: false` over an incumbent that is gone.
+#[test]
+fn successor_crashes_before_ready_and_o_cannot_resume() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().resume_fails().spawn(SPAWN);
+
+    let exit = fx
+        .perform_handoff()
+        .crash_successor_at(primitive_points::N_BEFORE_ANNOUNCE_READY)
+        .run(HANDOFF);
+    assert_eq!(
+        exit.status.code(),
+        Some(3),
+        "perform_handoff must return Err, got {:?}",
+        exit.status
+    );
+    let log = format!("{}{}", exit.stdout, exit.stderr);
+    assert!(
+        log.contains("could not resume"),
+        "the error names the failed resume: {log}"
+    );
+    assert!(!fx.marker_exists("supervisor-aborted"));
+
+    // O exited rather than serve with a writer it could not reopen.
+    assert!(fx.marker_exists("resume-called"));
+    let o_exit = primitive.wait_exit(Duration::from_secs(5));
+    assert!(
+        o_exit.status.code().is_some_and(|c| c != 0),
+        "O must exit with an error after a failed resume: {:?}",
+        o_exit.status
+    );
+    assert!(matches!(fx.flock_state(), FlockState::Free));
+}
+
 // ----------------------------------------------------------------- incumbent
 
 /// O's `seal()` returns an error. S receives `SealFailed`, aborts N, and

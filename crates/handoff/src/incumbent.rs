@@ -298,7 +298,10 @@ impl Incumbent {
             // Hello/HelloAck is the connection's I/O; whether it worked is the
             // kernel's first event.
             let (session, first, err) = match self.open_session(stream) {
-                Ok(s) => (Some(s), ik::Event::Connected, None),
+                Ok(s) => {
+                    let proto = s.chosen;
+                    (Some(s), ik::Event::Connected { proto }, None)
+                }
                 Err(e) => (None, ik::Event::ConnectFailed, Some(e)),
             };
             match self.drive(&mut kernel, first, session, err, &drainable) {
@@ -308,6 +311,7 @@ impl Incumbent {
                     return Ok(());
                 }
                 Driven::LockLost(e) => return Err(e),
+                Driven::ResumeFailed(e) => return Err(Error::ResumeFailed(e.to_string())),
             }
         }
     }
@@ -451,14 +455,26 @@ impl Incumbent {
                         }
                     }
                 }
-                ik::Action::CallResume => match drainable.resume_after_abort() {
-                    Ok(()) => Some(ik::Event::ResumeOk),
-                    Err(e) => {
-                        tracing::error!(error = %e, "resume_after_abort failed");
-                        last_err = Some(e);
-                        Some(ik::Event::ResumeErr)
+                ik::Action::CallResume => {
+                    // Heartbeats keep S's liveness clock fresh while a slow
+                    // resume runs under a live session; with no session (the
+                    // recovery path) there is nobody to tell.
+                    let resumed = match session.as_ref() {
+                        Some(s) => run_with_heartbeats(&s.stream, s.chosen, || {
+                            drainable.resume_after_abort()
+                        }),
+                        None => drainable.resume_after_abort(),
+                    };
+                    match resumed {
+                        Ok(()) => Some(ik::Event::ResumeOk),
+                        Err(e) => {
+                            tracing::error!(error = %e, "resume_after_abort failed; incumbent exiting");
+                            let text = e.to_string();
+                            last_err = Some(e);
+                            Some(ik::Event::ResumeErr(text))
+                        }
                     }
-                },
+                }
                 ik::Action::AcquireLock { retry } => {
                     let acquired = if retry {
                         acquire_with_short_retry(&self.data_dir, RESUME_FLOCK_TIMEOUT)
@@ -491,6 +507,14 @@ impl Incumbent {
                             Some(ik::Event::SendFailed)
                         }
                     }
+                }
+                ik::Action::SendBestEffort(msg) => {
+                    if let Some(s) = session.as_ref()
+                        && let Err(e) = write_frame(&s.stream, s.chosen, &msg)
+                    {
+                        tracing::warn!(error = %e, message = short_name(&msg), "best-effort send failed");
+                    }
+                    None
                 }
                 ik::Action::SendHeartbeat => {
                     let s = session.as_ref().expect("BUG: heartbeat without a session");
@@ -530,6 +554,12 @@ impl Incumbent {
                 }
                 ik::Action::NextSession => return Driven::Next,
                 ik::Action::Exit(ik::ExitKind::Committed) => return Driven::Committed,
+                ik::Action::Exit(ik::ExitKind::ResumeFailed) => {
+                    let e = last_err
+                        .take()
+                        .expect("BUG: ResumeFailed without a resume error");
+                    return Driven::ResumeFailed(e);
+                }
                 ik::Action::Exit(ik::ExitKind::LockLost) => {
                     // The terminal condition is the flock re-acquire failure:
                     // surface that to the caller rather than the upstream
@@ -566,6 +596,8 @@ enum Driven {
     Next,
     Committed,
     LockLost(Error),
+    /// `resume_after_abort` failed: `serve` fails closed.
+    ResumeFailed(Error),
 }
 
 /// Read one frame. No read timeout is armed, so `poll_read` blocks until a

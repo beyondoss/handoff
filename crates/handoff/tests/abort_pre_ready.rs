@@ -63,9 +63,10 @@ fn resume_after_abort_replays_active_segment_and_reacquires_flock() {
     )
     .unwrap();
 
-    // Give the Incumbent a moment to process. We don't get an explicit ack;
-    // the next observation is that the flock is held again and resume was called.
-    // Probe by sending a fresh PrepareHandoff — it should succeed.
+    // O answers once it has resumed (protocol v2). Then probe with a fresh
+    // PrepareHandoff — it should succeed.
+    let (_, ack) = read_message(&mut stream).unwrap();
+    assert!(matches!(ack, Message::Resumed { handoff_id: h } if h == handoff_id));
     let new_id = HandoffId::new();
     write_message(
         &mut stream,

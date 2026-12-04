@@ -73,6 +73,10 @@ use uuid::Uuid;
 
 const MAX_PROCS: usize = 3; // P0 = original incumbent, P1/P2 = successors of handoff 1/2
 
+/// Every link speaks the newest protocol version. The older one is covered by
+/// the kernels' unit tests and the integration tests with a version-1 peer.
+const PV: u16 = handoff::protocol::PROTO_MAX;
+
 fn hid(n: u8) -> HandoffId {
     HandoffId(Uuid::from_u128(n as u128))
 }
@@ -350,7 +354,7 @@ fn s_feed(w: &mut W, ev: sk::Event) {
             match d {
                 sk::Done::Committed => w.report = Some(true),
                 sk::Done::Aborted(_) => w.report = Some(false),
-                sk::Done::Err(_) => {}
+                sk::Done::ResumeFailed(_) | sk::Done::Err(_) => {}
             }
             w.crash_after_report = false;
         }
@@ -382,7 +386,9 @@ fn msg_id(m: &Message) -> Option<HandoffId> {
         | Message::Begin { handoff_id }
         | Message::SealComplete { handoff_id, .. }
         | Message::SealFailed { handoff_id, .. }
-        | Message::Ready { handoff_id, .. } => Some(*handoff_id),
+        | Message::Ready { handoff_id, .. }
+        | Message::Resumed { handoff_id }
+        | Message::ResumeFailed { handoff_id, .. } => Some(*handoff_id),
         _ => None,
     }
 }
@@ -449,6 +455,14 @@ fn p7_s(k: &sk::State, m: &Message) -> bool {
                 Message::SealFailed { .. },
                 sk::Action::Return(sk::Done::Aborted(_))
             ) | (Message::Ready { .. }, sk::Action::DisarmChild)
+                | (
+                    Message::Resumed { .. },
+                    sk::Action::Return(sk::Done::Aborted(_))
+                )
+                | (
+                    Message::ResumeFailed { .. },
+                    sk::Action::Return(sk::Done::ResumeFailed(_))
+                )
         )
     })
 }
@@ -835,7 +849,7 @@ impl Model for Proto {
                     for k in ["SealRequest", "Commit", "Abort", "ResumeAfterAbort"] {
                         cand.push(Stale::ToO(k));
                     }
-                    for k in ["SealComplete", "SealFailed"] {
+                    for k in ["SealComplete", "SealFailed", "Resumed", "ResumeFailed"] {
                         cand.push(Stale::ToS(k));
                     }
                 }
@@ -887,8 +901,8 @@ impl Model for Proto {
                 let o = w.sock_owner;
                 w.ochan = Some(Chan::new());
                 w.o_idx = o;
-                o_feed(&mut w, o, ik::Event::Connected);
-                s_feed(&mut w, sk::Event::Done);
+                o_feed(&mut w, o, ik::Event::Connected { proto: PV });
+                s_feed(&mut w, sk::Event::Done { proto: PV });
             }
             Act::SConnectFail { ghost } => {
                 w.s.q.remove(0);
@@ -930,13 +944,13 @@ impl Model for Proto {
                     &mut w,
                     n,
                     nk::Event::Frame(Message::HelloAck {
-                        proto_version_chosen: 1,
+                        proto_version_chosen: PV,
                         handoff_id: id,
                     }),
                 );
                 n_feed(&mut w, n, nk::Event::WaitForBegin);
                 w.s.facts |= F_HELLO_N;
-                s_feed(&mut w, sk::Event::Done);
+                s_feed(&mut w, sk::Event::Done { proto: PV });
             }
             Act::SHelloFail => {
                 w.s.q.remove(0);
@@ -1101,7 +1115,7 @@ impl Model for Proto {
                             ik::Event::ResumeOk
                         } else {
                             w.resume_failed = true;
-                            ik::Event::ResumeErr
+                            ik::Event::ResumeErr("resume".into())
                         }
                     }
                     _ => unreachable!(),
@@ -1336,6 +1350,9 @@ impl Model for Proto {
                     && w.resume_failed
                     && matches!(w.s.outcome, Some(sk::Done::Aborted(_)))
             }),
+            Property::sometimes("reach: aborted, S reports O's failed resume", |m, w: &W| {
+                m.terminal(w) && matches!(w.s.outcome, Some(sk::Done::ResumeFailed(_)))
+            }),
             Property::sometimes("reach: S crashed, O serving again", |m, w: &W| {
                 m.terminal(w)
                     && w.victim == Some(Victim::S)
@@ -1378,6 +1395,11 @@ fn stale_msg(kind: &str) -> Message {
             listening_on: vec![],
             healthz_ok: true,
             advertised_revision_per_shard: vec![],
+        },
+        "Resumed" => Message::Resumed { handoff_id },
+        "ResumeFailed" => Message::ResumeFailed {
+            handoff_id,
+            error: "stale".into(),
         },
         _ => unreachable!(),
     }
@@ -1444,6 +1466,14 @@ impl Proto {
                     w.ps[p].iq.clear();
                     o_feed(w, p, ik::Event::SendFailed);
                 } else if w.o_idx == p
+                    && let Some(c) = w.ochan.as_mut()
+                    && c.s_open
+                {
+                    c.p2s.push(m);
+                }
+            }
+            ik::Action::SendBestEffort(m) => {
+                if w.o_idx == p
                     && let Some(c) = w.ochan.as_mut()
                     && c.s_open
                 {
@@ -1550,6 +1580,9 @@ fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'s
         );
         if let Some(path) = d {
             eprintln!("[{name}] counterexample for {}:", p.name);
+            if std::env::var_os("MODEL_STATE").is_some() {
+                eprintln!("    final state: {:?}", path.last_state());
+            }
             for (i, a) in path.into_actions().iter().enumerate() {
                 eprintln!("    {i:>2}. {a:?}");
             }
@@ -1588,10 +1621,7 @@ const KNOWN_MAIN: &[&str] = &[
     // O's recovery waits 2s for a flock that a slow N holds, then exits; N's
     // Ready write then fails (S is gone) and N exits too.
     "L1 single-crash-converges",
-    // Seal fails, resume fails (first call), the session cleanup calls
-    // resume again.
-    "P9 no-double-resume",
-    // S's ResumeAfterAbort has no ack: O's resume hook failing is invisible.
+    // N dies between writing Ready and S reading it: S commits a dead N.
     "P10 reported-state-true",
     // N wrote Ready and rebound the control socket, S timed out before
     // reading it and killed N: O serves behind a dead N's socket.
@@ -1613,12 +1643,11 @@ fn model_one_handoff_resume_hook_infallible() {
             resume_err: false,
             ..main_cfg()
         },
+        KNOWN_MAIN,
         &[
-            "P10 reported-state-true",
-            "L1 single-crash-converges",
-            "L2b abort-restores-control-socket",
+            "reach: aborted, O's resume hook failed",
+            "reach: aborted, S reports O's failed resume",
         ],
-        &["reach: aborted, O's resume hook failed"],
     );
 }
 
@@ -1638,6 +1667,8 @@ fn model_one_handoff_fair_timeouts() {
         &[
             "reach: aborted after Begin, O resumed",
             "reach: aborted, O's resume hook failed",
+            "reach: aborted, S reports O's failed resume",
+            "reach: aborted, S reports O's failed resume",
         ],
     );
 }
@@ -1654,6 +1685,7 @@ fn model_stale_ids() {
     };
     let unreached = &[
         "reach: aborted, O's resume hook failed",
+        "reach: aborted, S reports O's failed resume",
         "reach: S crashed, O serving again",
         "reach: S crashed, N took over",
         "reach: O gave up its flock re-acquire",
@@ -1661,7 +1693,7 @@ fn model_stale_ids() {
     check(
         "stale-ids",
         base.clone(),
-        &["L2 abort-restores", "L2b abort-restores-control-socket"],
+        &["L2b abort-restores-control-socket"],
         unreached,
     );
     // Which frame kinds break P7 (none: every id-carrying frame is fenced).
@@ -1674,6 +1706,8 @@ fn model_stale_ids() {
         "SealComplete",
         "SealFailed",
         "Ready",
+        "Resumed",
+        "ResumeFailed",
     ] {
         let checker = Proto {
             only_stale: Some(kind),
@@ -1715,6 +1749,8 @@ fn model_retry_slow_restart() {
             "reach: aborted after SealFailed",
             "reach: aborted after Begin, O resumed",
             "reach: aborted, O's resume hook failed",
+            "reach: aborted, S reports O's failed resume",
+            "reach: aborted, S reports O's failed resume",
             "reach: S crashed, O serving again",
             "reach: S crashed, N took over",
         ],
@@ -1747,6 +1783,7 @@ fn model_retry_after_restart() {
         &[
             "reach: aborted after SealFailed",
             "reach: aborted after Begin, O resumed",
+            "reach: aborted, S reports O's failed resume",
         ],
     );
 }
@@ -1780,6 +1817,13 @@ fn probe_configs() {
     probe("main", main_cfg());
     probe("infallible", infallible.clone());
     probe("fair", fair.clone());
+    probe(
+        "main-ready-gap-safe",
+        Proto {
+            ready_gap_safe: true,
+            ..main_cfg()
+        },
+    );
     probe(
         "fair-ready-gap-safe",
         Proto {

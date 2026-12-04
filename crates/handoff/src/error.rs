@@ -72,6 +72,11 @@ pub enum Error {
     #[error("handoff aborted by peer: {0}")]
     Aborted(String),
 
+    /// The incumbent's `Drainable::resume_after_abort` failed. It cannot serve
+    /// and has exited (or is exiting): the abort did not restore the system.
+    #[error("incumbent could not resume after the abort: {0}")]
+    ResumeFailed(String),
+
     #[error("required env var {0} not set")]
     MissingEnv(&'static str),
 
