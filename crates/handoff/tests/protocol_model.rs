@@ -190,6 +190,8 @@ struct Sup {
 
 /// S read O's `Resumed` answer to `ResumeAfterAbort`.
 const B_RESUMED: u8 = 1;
+/// S's probe was answered by O.
+const B_PROBED_O: u8 = 2;
 
 const F_HELLO_N: u8 = 1;
 const F_DRAINED: u8 = 2;
@@ -249,6 +251,10 @@ struct W {
     crash_after_report: bool,
     /// Successors that hung (a fault each).
     hangs: u8,
+    /// `crashes` when O last sent `Resumed`: a crash since then happened while
+    /// the answer was in flight, and S may read an answer from a process that
+    /// has died since (no protocol can see that).
+    answered_at: u8,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -280,6 +286,10 @@ enum Act {
     SHelloFail,
     SCheckChild,
     SCheckPeer,
+    /// `ProbeOwner`: an incumbent answers `Hello`.
+    SProbe,
+    /// `ProbeOwner` gives up.
+    SOwnerTimeout,
     SExec {
         fail: bool,
         what: String,
@@ -311,6 +321,11 @@ enum Act {
     OAcqErr(usize),
     /// The recovery wait ends: a successor owns the control socket.
     OTakenOver(usize),
+    /// The takeover wait outlasts its bound with a successor still holding the
+    /// flock.
+    OTimeout(usize),
+    /// `KillSuccessor`.
+    OKill(usize),
     ORebind(usize),
     NRecv(usize),
     NEof(usize),
@@ -635,7 +650,14 @@ impl Proto {
         if committed {
             return Proto::serving(w, n) && w.sock_owner == n;
         }
-        if w.s.basis != B_RESUMED {
+        let strict = match w.s.basis {
+            B_PROBED_O => true,
+            // An answer already on the wire when its sender died is stale
+            // evidence, not a wrong decision.
+            B_RESUMED => w.crashes == w.answered_at,
+            _ => false,
+        };
+        if !strict {
             return true;
         }
         let o = w.o_idx;
@@ -688,6 +710,11 @@ impl Proto {
                         out.push(Act::SSpawnOk);
                     }
                     sk::Action::CheckChild => out.push(Act::SCheckChild),
+                    sk::Action::ProbeOwner => {
+                        if Proto::accepting(w) {
+                            out.push(Act::SProbe);
+                        }
+                    }
                     sk::Action::CheckPeer(_) => out.push(Act::SCheckPeer),
                     sk::Action::HelloN => {
                         if w.ps[w.n_idx].alive && !w.ps[w.n_idx].hung {
@@ -775,7 +802,8 @@ impl Proto {
                                 out.push(Act::OAcqErr(p));
                             }
                         }
-                        ik::Action::AcquireLock { retry: true } => {
+                        ik::Action::KillSuccessor => out.push(Act::OKill(p)),
+                        ik::Action::AcquireLock { retry: true } | ik::Action::AwaitTakeover => {
                             // The recovery wait: a control socket that is not
                             // O's and belongs to a live process is the
                             // incumbent's; otherwise the flock is acquired
@@ -861,6 +889,27 @@ impl Proto {
         {
             out.push(Act::SResumeGaveUp);
         }
+        // O's takeover wait times out only once S has stopped reporting that N
+        // owns the socket (S's bound is the shorter, see `OWNER_PROBE_TIMEOUT`).
+        let s_probing = s.alive && s.q.first() == Some(&sk::Action::ProbeOwner);
+        for p in 0..MAX_PROCS {
+            if w.ps[p].alive
+                && matches!(
+                    w.ps[p].iq.first(),
+                    Some(ik::Action::AcquireLock { retry: true } | ik::Action::AwaitTakeover)
+                )
+                && !s_probing
+                // The wait keeps going while a takeover or the flock is
+                // available to it.
+                && !(w.sock_owner != p && w.ps[w.sock_owner].alive)
+                && w.flock.is_some()
+            {
+                out.push(Act::OTimeout(p));
+            }
+        }
+        if s.alive && s.q.first() == Some(&sk::Action::ProbeOwner) {
+            out.push(Act::SOwnerTimeout);
+        }
         if s.alive
             && let Some(head) = s.q.first()
         {
@@ -939,6 +988,7 @@ impl Model for Proto {
             report: None,
             crash_after_report: false,
             hangs: 0,
+            answered_at: 0,
         }]
     }
 
@@ -1165,6 +1215,26 @@ impl Model for Proto {
                     },
                 );
             }
+            Act::SProbe => {
+                w.s.q.remove(0);
+                // The connection reaches whoever owns the control socket and
+                // is dropped after the `Hello`.
+                let owner = w.sock_owner;
+                w.ps[owner].ghosts = (w.ps[owner].ghosts + 1).min(2);
+                let ev = if owner == w.n_idx {
+                    sk::Event::Owner(sk::Peer::N)
+                } else if owner == w.o_idx {
+                    w.s.basis = B_PROBED_O;
+                    sk::Event::Owner(sk::Peer::O)
+                } else {
+                    sk::Event::OwnerForeign
+                };
+                s_feed(&mut w, ev);
+            }
+            Act::SOwnerTimeout => {
+                w.s.q.remove(0);
+                s_feed(&mut w, sk::Event::OwnerTimeout);
+            }
             Act::SCheckChild => {
                 w.s.q.remove(0);
                 let alive = w.ps[w.n_idx].alive;
@@ -1327,6 +1397,7 @@ impl Model for Proto {
                 }
                 let ev = match head {
                     ik::Action::CallDrain { .. } => {
+                        w.ps[p].committed_recv = false;
                         w.ps[p].resumes = 0;
                         w.ps[p].resumed_ok = false;
                         if ok {
@@ -1352,7 +1423,7 @@ impl Model for Proto {
                         if w.ps[p].resumed_ok {
                             w.viol |= V_P9B;
                         }
-                        if w.ps[p].committed_recv {
+                        if w.ps[p].committed_recv && w.ps[w.n_idx].alive {
                             w.viol |= V_P6;
                         }
                         if ok {
@@ -1370,7 +1441,7 @@ impl Model for Proto {
             }
             Act::OAcqOk(p) => {
                 w.ps[p].iq.remove(0);
-                if w.ps[p].committed_recv {
+                if w.ps[p].committed_recv && w.ps[w.n_idx].alive {
                     w.viol |= V_P6;
                 }
                 w.flock = Some(p);
@@ -1383,6 +1454,24 @@ impl Model for Proto {
             Act::OTakenOver(p) => {
                 w.ps[p].iq.remove(0);
                 o_feed(&mut w, p, ik::Event::TakenOver);
+            }
+            Act::OTimeout(p) => {
+                w.ps[p].iq.remove(0);
+                o_feed(&mut w, p, ik::Event::TakeoverTimedOut);
+            }
+            Act::OKill(p) => {
+                w.ps[p].iq.remove(0);
+                let ev = if w.sock_owner != p && w.ps[w.sock_owner].alive {
+                    // It bound in the meantime: it is the incumbent, not hung.
+                    ik::Event::TakenOver
+                } else {
+                    let n = w.n_idx;
+                    if w.ps[n].alive {
+                        kill(&mut w, n);
+                    }
+                    ik::Event::SuccessorKilled
+                };
+                o_feed(&mut w, p, ev);
             }
             Act::ORebind(p) => {
                 w.ps[p].iq.remove(0);
@@ -1568,7 +1657,9 @@ impl Model for Proto {
             }),
             Property::always("P4 commit-implies-ready", |_, w: &W| w.viol & V_P4 == 0),
             Property::always("P5 no-orphan-kill", |_, w: &W| w.viol & V_P5 == 0),
-            Property::always("P6 committed-is-terminal", |_, w: &W| w.viol & V_P6 == 0),
+            Property::always("P6 committed-resumes-only-over-dead-N", |_, w: &W| {
+                w.viol & V_P6 == 0
+            }),
             Property::always("P7 id-fencing", |_, w: &W| w.viol & V_P7 == 0),
             Property::always("P8 journal-truthful", |_, w: &W| w.viol & V_P8 == 0),
             Property::always("P9 no-double-resume", |_, w: &W| w.viol & V_P9 == 0),
@@ -1625,10 +1716,13 @@ impl Model for Proto {
                     || !matches!(w.s.outcome, Some(sk::Done::Aborted(_)))
                     || w.sock_owner == w.o_idx
             }),
-            // A hung successor that holds the flock is reaped, and with no
-            // crash and no fault but the hang, O ends up serving.
+            // A hung successor that holds the flock is reaped unless O crashed
+            // (a dead O leaves nobody to do it: the service manager restarts
+            // it, and its cold start refuses a flock a live process holds), and
+            // with no crash and no fault but the hang, O ends up serving.
             Property::always("L4 hung-successor-reaped", |m, w: &W| {
-                if !m.terminal(w) || w.hangs == 0 {
+                let o_crashed = w.crashes > 0 && !(w.o_idx < MAX_PROCS && w.ps[w.o_idx].alive);
+                if !m.terminal(w) || w.hangs == 0 || o_crashed {
                     return true;
                 }
                 let holds = (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].hung && w.flock == Some(p));
@@ -1799,6 +1893,7 @@ impl Proto {
             | sk::Action::HelloN
             | sk::Action::CheckChild
             | sk::Action::CheckPeer(_)
+            | sk::Action::ProbeOwner
             | sk::Action::Read { .. }
             | sk::Action::ReadMore => unreachable!("result-yielding action executed as SExec"),
         }
@@ -1807,6 +1902,9 @@ impl Proto {
     fn o_exec(&self, w: &mut W, p: usize, head: ik::Action, fail: bool) {
         match head {
             ik::Action::Send(m) => {
+                if matches!(m, Message::Resumed { .. }) {
+                    w.answered_at = w.crashes;
+                }
                 if fail {
                     w.ps[p].iq.clear();
                     o_feed(w, p, ik::Event::SendFailed);
@@ -1861,6 +1959,8 @@ impl Proto {
             | ik::Action::CallSeal
             | ik::Action::CallResume
             | ik::Action::Rebind
+            | ik::Action::KillSuccessor
+            | ik::Action::AwaitTakeover
             | ik::Action::AcquireLock { .. } => {
                 unreachable!("result-yielding action executed as OExec")
             }
@@ -2048,7 +2148,7 @@ fn model_embedded() {
             ..main_cfg()
         },
         &[],
-        &["reach: O gave up its flock re-acquire"],
+        &[],
     );
 }
 
@@ -2079,7 +2179,7 @@ fn model_embedded_hung_successor() {
             ..main_cfg()
         },
         &[],
-        &["reach: O gave up its flock re-acquire"],
+        &[],
     );
 }
 

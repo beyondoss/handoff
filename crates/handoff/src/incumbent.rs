@@ -26,8 +26,9 @@ use crate::frame::{FrameAccumulator, write_frame};
 use crate::kernel::incumbent as ik;
 use crate::lock::DataDirLock;
 use crate::metrics::events;
+use crate::process;
 use crate::protocol::{
-    Capabilities, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
+    Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
 };
 use crate::sock;
 use crate::util::now_unix_ms;
@@ -35,6 +36,28 @@ use crate::util::now_unix_ms;
 /// How often the recovery wait polls for the data-dir flock (and for a
 /// successor that has taken over the control socket).
 const RECOVER_POLL: Duration = Duration::from_millis(25);
+
+/// How long O waits for a successor that holds the flock to own the control
+/// socket after a `Commit`. The successor has sent `Ready`, so its init is
+/// done; what is left is a `bind`. Longer than the supervisor's
+/// `OWNER_PROBE_TIMEOUT` (5 s): S stops reporting that N owns the socket
+/// before O can kill it, so a `Committed` report is never followed by O killing
+/// the successor it reported.
+pub const COMMIT_TAKEOVER: Duration = Duration::from_secs(10);
+
+/// The least time O gives a successor that holds the flock to take over after
+/// it lost the supervisor. The bound is the handoff's own deadline (the
+/// successor's init may use all of it), but never less than this: a handoff
+/// that is already past its deadline has a successor that is about to bind.
+pub const RECOVER_FLOOR: Duration = Duration::from_secs(10);
+
+/// Slack past the handoff deadline, as the supervisor's `WIRE_SLACK`: its
+/// reads run that far past the deadline for replies already on the wire.
+const DEADLINE_SLACK: Duration = Duration::from_secs(1);
+
+/// How long O waits for the flock to come free after it killed the successor
+/// that held it. The kernel releases it as the process dies.
+const KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// Cadence of heartbeats emitted while the incumbent is blocked in a
 /// long-running consumer hook (`drain` or `seal`). With the supervisor's
@@ -69,6 +92,21 @@ pub struct Incumbent {
     /// the path means someone else is the incumbent.
     socket_path: PathBuf,
     socket_id: Option<FileId>,
+    /// What O knows of the handoff in flight, from `PrepareHandoff`: the
+    /// bound on a successor's init and the successor's identity.
+    handoff: Option<HandoffClock>,
+    /// The successor was killed in this recovery.
+    killed: bool,
+}
+
+/// The clock and the successor of the handoff `PrepareHandoff` announced.
+struct HandoffClock {
+    /// When the handoff's overall deadline passes, as O reckons it.
+    deadline_at: Instant,
+    /// The successor's pid and start id ([`process::start_id`]), read when it
+    /// was announced (it was spawned a moment before), so a later kill names
+    /// that process and not one that reused the pid.
+    successor: Option<(u32, Option<u64>)>,
 }
 
 /// `(device, inode)` of a file: enough to tell whether a path still names the
@@ -174,6 +212,8 @@ fn bind_replacing(socket_path: &Path, lock: DataDirLock) -> Result<Incumbent> {
         build_id: Vec::new(),
         socket_path: socket_path.to_path_buf(),
         socket_id: file_id(socket_path),
+        handoff: None,
+        killed: false,
     })
 }
 
@@ -266,20 +306,26 @@ impl Incumbent {
         }
     }
 
-    /// The recovery wait after losing S while sealed (see
-    /// [`ik::Action::AcquireLock`]): take the flock when it is free, stop when
-    /// a successor owns the control socket.
+    /// Does a live process listen on a control socket path that is not ours?
+    fn taken_over(&self) -> bool {
+        self.superseded() && UnixStream::connect(&self.socket_path).is_ok()
+    }
+
+    /// The wait for the flock after losing S while sealed, or after a `Commit`
+    /// (see [`ik::Action::AcquireLock`], [`ik::Action::AwaitTakeover`]): take
+    /// the flock when it is free, stop when a successor owns the control
+    /// socket, and give up at `bound`.
     ///
     /// A control socket that belongs to a live process is the incumbent's,
     /// whatever the flock says: between handoffs it has released the flock to
     /// seal. Only a control socket nobody listens on (its owner died) leaves O
     /// the incumbent.
-    fn recover_acquire(&mut self) -> std::result::Result<ik::Event, Error> {
+    fn recover_acquire(&mut self, bound: Instant) -> std::result::Result<ik::Event, Error> {
         loop {
             // Checked before the acquire: grabbing the flock even for a moment
             // would fail the successor of the next handoff, which acquires it
             // without waiting.
-            if self.superseded() && UnixStream::connect(&self.socket_path).is_ok() {
+            if self.taken_over() {
                 return Ok(ik::Event::TakenOver);
             }
             match DataDirLock::acquire(&self.data_dir) {
@@ -287,10 +333,68 @@ impl Incumbent {
                     self.lock = Some(lock);
                     return Ok(ik::Event::AcquireOk);
                 }
+                Err(Error::LockHeld { .. }) if Instant::now() >= bound => {
+                    return Ok(ik::Event::TakeoverTimedOut);
+                }
                 Err(Error::LockHeld { .. }) => thread::sleep(RECOVER_POLL),
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// How long the recovery wait that starts now may last: a successor that
+    /// holds the flock and has not bound by then is hung. Never less than
+    /// [`RECOVER_FLOOR`], and the handoff's own deadline if that is later (the
+    /// successor's init may use all of it).
+    fn recover_bound(&self) -> Instant {
+        let now = Instant::now();
+        if self.killed {
+            return now + KILL_GRACE;
+        }
+        let floor = now + RECOVER_FLOOR;
+        match &self.handoff {
+            Some(h) => floor.max(h.deadline_at + DEADLINE_SLACK),
+            None => floor,
+        }
+    }
+
+    /// Kill the successor the handoff named, unless it has taken over in the
+    /// meantime. The process is signalled only if its start id is still the
+    /// one read when it was announced, so a pid that has been reused is never
+    /// signalled; where the platform cannot read a start id nothing is killed.
+    fn kill_successor(&mut self) -> ik::Event {
+        if self.taken_over() {
+            return ik::Event::TakenOver;
+        }
+        let Some((pid, start)) = self.handoff.as_ref().and_then(|h| h.successor) else {
+            tracing::error!("no successor identity recorded; cannot kill it");
+            return ik::Event::KillFailed;
+        };
+        if !process::START_ID_SUPPORTED || pid <= 1 || pid == std::process::id() {
+            tracing::error!(pid, "cannot verify the successor's identity; not killing it");
+            return ik::Event::KillFailed;
+        }
+        match start {
+            // It had already exited when it was announced.
+            None => {}
+            Some(start) if process::start_id(pid) == Some(start) => {
+                tracing::error!(
+                    pid,
+                    "successor holds the flock and never took over; killing it"
+                );
+                if let Err(e) = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                ) {
+                    tracing::error!(pid, error = %e, "could not kill the successor");
+                    return ik::Event::KillFailed;
+                }
+            }
+            // Gone, or the pid belongs to someone else now.
+            Some(_) => {}
+        }
+        self.killed = true;
+        ik::Event::SuccessorKilled
     }
 
     pub fn serve<D: Drainable + 'static>(mut self, drainable: D) -> Result<()> {
@@ -344,6 +448,9 @@ impl Incumbent {
                 Driven::TakenOver => {
                     tracing::info!("a successor owns the control socket; incumbent exiting");
                     return Ok(());
+                }
+                Driven::Stuck => {
+                    return Err(Error::Timeout("successor to take over the control socket"));
                 }
                 Driven::LockLost(e) => return Err(e),
                 Driven::ResumeFailed(e) => return Err(Error::ResumeFailed(e.to_string())),
@@ -433,6 +540,8 @@ impl Incumbent {
         let (next, actions) = ik::step(std::mem::take(kernel), first);
         *kernel = next;
         let mut pending: VecDeque<ik::Action> = actions.into();
+        // The `PrepareHandoff` just read, until the kernel has decided on it.
+        let mut prepared: Option<(HandoffId, u32, u64)> = None;
         loop {
             let action = pending
                 .pop_front()
@@ -440,7 +549,17 @@ impl Incumbent {
             let event = match action {
                 ik::Action::ReadFrame => {
                     let s = session.as_mut().expect("BUG: read without a session");
-                    Some(read_event(s, &mut last_err))
+                    let event = read_event(s, &mut last_err);
+                    if let ik::Event::Frame(Message::PrepareHandoff {
+                        handoff_id,
+                        successor_pid,
+                        deadline_ms,
+                        ..
+                    }) = &event
+                    {
+                        prepared = Some((*handoff_id, *successor_pid, *deadline_ms));
+                    }
+                    Some(event)
                 }
                 ik::Action::CallDrain { budget_ms } => {
                     let s = session.as_ref().expect("BUG: drain without a session");
@@ -510,9 +629,21 @@ impl Incumbent {
                         }
                     }
                 }
+                ik::Action::AwaitTakeover => {
+                    let bound = Instant::now() + COMMIT_TAKEOVER;
+                    match self.recover_acquire(bound) {
+                        Ok(event) => Some(event),
+                        Err(e) => {
+                            last_err = Some(e);
+                            Some(ik::Event::AcquireErr)
+                        }
+                    }
+                }
+                ik::Action::KillSuccessor => Some(self.kill_successor()),
                 ik::Action::AcquireLock { retry } => {
                     let acquired = if retry {
-                        self.recover_acquire()
+                        let bound = self.recover_bound();
+                        self.recover_acquire(bound)
                     } else {
                         DataDirLock::acquire(&self.data_dir).map(|lock| {
                             self.lock = Some(lock);
@@ -592,7 +723,10 @@ impl Incumbent {
                 }
                 ik::Action::EndSession(outcome) => {
                     if outcome == ik::Outcome::Committed {
-                        tracing::info!(target: events::COMMIT, "handoff committed");
+                        tracing::info!(
+                            target: events::COMMIT,
+                            "commit received; waiting for the successor to own the control socket"
+                        );
                     }
                     None
                 }
@@ -603,6 +737,7 @@ impl Incumbent {
                 ik::Action::NextSession => return Driven::Next,
                 ik::Action::Exit(ik::ExitKind::Committed) => return Driven::Committed,
                 ik::Action::Exit(ik::ExitKind::TakenOver) => return Driven::TakenOver,
+                ik::Action::Exit(ik::ExitKind::SuccessorStuck) => return Driven::Stuck,
                 ik::Action::Exit(ik::ExitKind::ResumeFailed) => {
                     let e = last_err
                         .take()
@@ -628,6 +763,18 @@ impl Incumbent {
                 let (next, actions) = ik::step(std::mem::take(kernel), event);
                 *kernel = next;
                 pending = actions.into();
+                // Only a `PrepareHandoff` the kernel took (it is draining for
+                // that id) names the successor O may later kill.
+                if let Some((id, pid, deadline_ms)) = prepared.take()
+                    && kernel.wait == ik::Wait::Drain
+                    && kernel.session.active == Some(id)
+                {
+                    self.handoff = Some(HandoffClock {
+                        deadline_at: Instant::now() + Duration::from_millis(deadline_ms),
+                        successor: Some((pid, process::start_id(pid))),
+                    });
+                    self.killed = false;
+                }
             }
         }
     }
@@ -646,6 +793,8 @@ enum Driven {
     Committed,
     /// A successor took over after the supervisor was lost.
     TakenOver,
+    /// A successor holds the flock, never took over and could not be killed.
+    Stuck,
     LockLost(Error),
     /// `resume_after_abort` failed: `serve` fails closed.
     ResumeFailed(Error),

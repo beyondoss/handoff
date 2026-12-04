@@ -10,8 +10,14 @@ pub fn start_id(pid: u32) -> Option<u64> {
     imp::start_id(pid)
 }
 
+/// Can [`start_id`] read a start id on this platform? Where it cannot, nothing
+/// that needs a process's identity (a kill by pid) may act.
+pub const START_ID_SUPPORTED: bool = imp::SUPPORTED;
+
 #[cfg(target_os = "linux")]
 mod imp {
+    pub const SUPPORTED: bool = true;
+
     pub fn start_id(pid: u32) -> Option<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // `pid (comm) state ...`; comm may contain spaces and parentheses, so
@@ -25,6 +31,8 @@ mod imp {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod imp {
+    pub const SUPPORTED: bool = true;
+
     pub fn start_id(pid: u32) -> Option<u64> {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -50,6 +58,8 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
+    pub const SUPPORTED: bool = false;
+
     pub fn start_id(_pid: u32) -> Option<u64> {
         None
     }
