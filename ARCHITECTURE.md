@@ -562,34 +562,34 @@ The numbered list is the original statement of the invariants; the table below i
 | P7 | id-fencing: a frame with a foreign handoff id does not have its own effect | model `P7 id-fencing` (stale-id config); integration `protocol_violations`, `concurrent_handoff` | **red**: N's `Abort` ignores the id (`kernel/successor.rs`, `Message::Abort { reason, .. }`); the other seven id-carrying frames are fenced |
 | P8 | journal-truthful: the journal never shows a phase later than S has acknowledged | model `P8 journal-truthful`; integration `crash_matrix` journal-phase asserts | holds |
 | P9 | no-double-resume: `resume_after_abort` is called at most once per abort | model `P9 no-double-resume`; refinement `P9b` (never again after a successful resume) | **red** for P9, holds for P9b: when seal fails and the first resume call also fails, the session cleanup calls resume a second time (a retry, not a repeat of a success) |
-| P10 | reported-state-true: `committed: true` => N serves; `committed: false` => O serves (or O is dead and nothing serves), judged at quiescence unless a process crashes after the report or N is already dead when S decides | model `P10 reported-state-true` | **red**: `ResumeAfterAbort` has no ack, so S reports `committed: false` while O's resume hook failed; and in the retry config the first handoff's orphaned N serves while the second handoff reports `committed: false` |
+| P10 | reported-state-true: `committed: true` => N serves; `committed: false` => O serves (or O is dead and nothing serves), judged at quiescence unless a process crashes after S's decision | model `P10 reported-state-true` | **red**: `ResumeAfterAbort` has no ack, so S reports `committed: false` while O's resume hook failed; N can die between writing `Ready` and S reading it, and S commits a dead N; and in the retry config the first handoff's orphaned N serves while the second handoff reports `committed: false` |
 
 *Liveness / convergence* (checked as "every quiescent state satisfies": no process step, timeout, S start or S restart is enabled):
 
 | # | Property | Checked by | Status |
 |---|----------|------------|--------|
-| L1 | after any single crash (no other fault) exactly one of O/N serves, unless the crashed one was the serving incumbent or an N that already wrote `Ready` | model `L1 single-crash-converges`; integration `crash_matrix` (`supervisor_crashes_after_begin_sent_converges`, ...) | **red** with timers free to fire; holds when a timer fires only if nothing else can progress (`model_one_handoff_fair_timeouts`). Counterexample: S dies after `Begin`; N holds the flock through a slow init; O's 2s re-acquire (`RESUME_FLOCK_TIMEOUT`) expires and `serve` returns Err; N's `Ready` write fails (EPIPE) and N exits. Neither serves. Reproduced by the ignored integration test `crash_matrix::supervisor_crashes_after_begin_with_slow_successor_converges` |
+| L1 | after any single crash (no other fault) the number serving at quiescence is: S crashed, 1; N crashed before S received its `Ready` (before writing it, or written but unread), 1 (O resumes); O crashed after S received `SealComplete`, 1 (N must take over). At most 1 where the victim was the sole owner: N after S received `Ready`, O before S received `SealComplete`, anything after S reported | model `L1 single-crash-converges`; integration `crash_matrix` (`supervisor_crashes_after_begin_sent_converges`, ...) | **red**. (a) With timers free to fire: S dies after `Begin`; N holds the flock through a slow init; O's 2s re-acquire (`RESUME_FLOCK_TIMEOUT`) expires and `serve` returns Err; N's `Ready` write fails (EPIPE) and N exits. Neither serves. Reproduced by the ignored integration test `crash_matrix::supervisor_crashes_after_begin_with_slow_successor_converges`. (b) With fair timers (`model_one_handoff_fair_timeouts`): N dies after writing `Ready`, S reads the buffered `Ready` and commits, O exits; neither serves. With no crash in that gap (`fair-ready-gap-safe`, a probe-only configuration) L1 holds |
+
 | L2 | an aborted handoff (no crash, resume hook not failing) leaves O serving and holding the flock, no live N, the journal clear | model `L2 abort-restores`; integration `abort_pre_ready`, `abort_seal_failed`, `incumbent_seal_failure_keeps_o_alive` | holds; red when a stale-id frame tears O's session down while sealed |
 | L2b | the same, and O's control socket is the one bound (a retry can reach O) | model `L2b abort-restores-control-socket` | **red**: N writes `Ready` and rebinds the control socket in `announce_and_bind`; S's `Ready` read times out first, aborts and kills N; O resumes behind a dead N's socket |
 | L3 | after S restart and `resume_from_journal`, a new handoff completes | model `L3 retry-completes` | **red** unless S restarts only after O's 2s recovery window with every process settled (`model_retry_slow_restart` holds under that, plus prompt successors and no spurious timers). Counterexamples: the crashed handoff's N is alive and orphaned (`resume_from_journal` never kills `successor_pid`) and takes the flock when the second handoff's O releases it; or O is still inside its 2s re-acquire window and takes the flock N1 releases |
 
-Bound: one handoff, at most two crashes and two faults (hook Err, journal failure, spawn failure); retry configuration: one crash, one fault, an S restart and a second handoff; stale-id configuration: one foreign-id frame. Unique states: 7968 / 34700 / 10031. Timeouts are free nondeterministic events. Not modelled: heartbeat frames, `bind_after_ready` failing, `JournalClear` failing, partial frames, hook panics. A model counterexample is recorded as an expected red in the test (`KNOWN_MAIN` etc.); fixing the code flips that test, and the property stays as written.
+Bound: one handoff, at most two crashes and two faults (hook Err, journal failure, spawn failure); retry configuration: one crash, one fault, an S restart and a second handoff; stale-id configuration: one foreign-id frame. Unique states: 8353 / 34786 / 10031. Timeouts are free nondeterministic events. Not modelled: heartbeat frames, `bind_after_ready` failing, `JournalClear` failing, partial frames, hook panics. A model counterexample is recorded as an expected red in the test (`KNOWN_MAIN` etc.); fixing the code flips that test, and the property stays as written.
 
-Every property has a kernel mutant that turns it red (sweep: `probe_configs` in `protocol_model.rs`, run with `--ignored --nocapture` against a sed-mutated kernel; the mutants and the property each turns red, others in parentheses):
+Every property has a kernel mutant that turns it red. The sweep is `mise run test:mutants:rs` (`crates/handoff/tests/mutants/run.py`; the table is `mutants.py` beside it). It probes every configuration of `protocol_model.rs` (`probe_configs`, ignored, prints the red properties without asserting) on the pristine tree, applies each mutant to `src/kernel/*.rs`, probes again, and requires the mutant's property among the newly red ones; the file is restored from memory afterwards. The mutants, and the property each turns red (others in parentheses):
 
 | Property | Mutant (kernel) |
 |----------|-----------------|
-| P1 (P3 in the retry config) | sealed `Abort`/`ResumeAfterAbort` resumes without re-acquiring the flock (`kernel/incumbent.rs::abort`) |
-| P2 (P1) | `DrainOk` also releases the flock |
-| P4 | `Ready` timeout commits instead of aborting (`kernel/supervisor.rs`) |
-| P5 | `commit` also kills N after disarming |
-| P6 | `Commit` handled as `Abort` |
-| P7 | `SealRequest` id check weakened to "any active id" (stale-`SealRequest` config) |
-| P8 | `Journal(Draining)` written as `Journal(Sealing)` |
-| P9, P9b | resume after `SealFailed` leaves `drained` set, so cleanup resumes again |
-| P10 | `SealFailed` reported as committed |
-| L1 | EOF while sealed treated as a clean close, no flock re-acquire (fair-timers config) |
-| L2 (P10) | post-`Begin` abort does not kill N |
-| L2b (P5) | `Ready` with the right id aborts instead of committing (fair-timers config) |
-| L3 (P9, P9b) | session state not reset on a new connection (slow-restart config) |
-
+| P1 (P3 in the retry config) | M1: sealed `Abort`/`ResumeAfterAbort` resumes without re-acquiring the flock (`kernel/incumbent.rs::abort`) |
+| P2 (P1) | M2: `DrainOk` also releases the flock |
+| P4 | M4: `Ready` timeout commits instead of aborting (`kernel/supervisor.rs`) |
+| P5 | M5: `commit` also kills N after disarming |
+| P6 | M6: `Commit` handled as `Abort` |
+| P7 | M7: `SealRequest` id check weakened to "any active id" (stale-`SealRequest` config) |
+| P8 | M8: `Journal(Draining)` written as `Journal(Sealing)` |
+| P9, P9b | M9: resume after `SealFailed` leaves `drained` set, so cleanup resumes again |
+| P10 | M10: `SealFailed` reported as committed (stale-id configs, where P10 is otherwise green) |
+| L1 | M11: EOF while sealed treated as a clean close, no flock re-acquire (`fair-ready-gap-safe` config) |
+| L2 (P10) | M12: post-`Begin` abort does not kill N |
+| L2b (P5) | M13: `Ready` with the right id aborts instead of committing (fair-timers config) |
+| L3 (P9, P9b) | M14: session state not reset on a new connection (slow-restart config) |

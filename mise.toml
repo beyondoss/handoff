@@ -22,5 +22,12 @@ run = "cargo test --workspace --lib"
 [tasks."test:integration:rs"]
 run = "cargo test --workspace --tests"
 
+[tasks."test:model:rs"]
+run = "cargo test -p beyond-handoff --test protocol_model"
+
+[tasks."test:mutants:rs"]
+description = "Kernel mutant sweep: every property's mutant must turn it red (minutes)"
+run = "python3 crates/handoff/tests/mutants/run.py"
+
 [tasks."test"]
 run = "cargo test --workspace"

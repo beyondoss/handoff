@@ -174,14 +174,21 @@ const V_P8: u16 = 32;
 const V_P9: u16 = 64;
 const V_P9B: u16 = 128;
 
+/// What L1 owes after a crash, by who crashed and how far the handoff had
+/// got. Decided at the instant of the crash.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Victim {
+    /// S crashed: exactly one process serves at quiescence.
     S,
-    /// The serving incumbent (O, or a bound N).
-    Incumbent,
-    Successor {
-        announced: bool,
-    },
+    /// A process that was not the sole owner crashed: exactly one still
+    /// serves. N before S received its `Ready` (including a `Ready` written
+    /// but unread: O resumes), and O after S received `SealComplete` (N must
+    /// take over).
+    Exact,
+    /// The victim was the sole owner: at most one serves. N after S received
+    /// `Ready`; O before S received `SealComplete`; any process after S
+    /// reported.
+    AtMostOne,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -203,9 +210,7 @@ struct W {
     resume_failed: bool,
     /// S's decision at the step the kernel emitted its `Return`.
     report: Option<bool>,
-    /// N was alive when S decided `committed: true`. A process that dies
-    /// between writing `Ready` and S reading it cannot be known to S.
-    report_n_alive: bool,
+    /// A process crashed after S decided (the report may no longer hold).
     crash_after_report: bool,
 }
 
@@ -273,6 +278,10 @@ struct Proto {
     slow_restart: bool,
     /// Only inject this stale frame kind (all when `None`).
     only_stale: Option<&'static str>,
+    /// Probe-only: no process crashes in the gap between N writing `Ready`
+    /// and S reading it, so the mutant sweep can see L1 where that race (P10,
+    /// L1) would otherwise already be red.
+    ready_gap_safe: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -334,10 +343,7 @@ fn s_feed(w: &mut W, ev: sk::Event) {
     for a in &acts {
         if let sk::Action::Return(d) = a {
             match d {
-                sk::Done::Committed => {
-                    w.report = Some(true);
-                    w.report_n_alive = w.ps[w.n_idx].alive;
-                }
+                sk::Done::Committed => w.report = Some(true),
                 sk::Done::Aborted(_) => w.report = Some(false),
                 sk::Done::Err(_) => {}
             }
@@ -733,7 +739,6 @@ impl Model for Proto {
             viol: 0,
             resume_failed: false,
             report: None,
-            report_n_alive: true,
             crash_after_report: false,
         }]
     }
@@ -848,7 +853,8 @@ impl Model for Proto {
                 out.push(Act::Crash(Who::S));
             }
             for p in 0..MAX_PROCS {
-                if w.ps[p].alive {
+                let in_ready_gap = w.ps[p].ready_sent && p == w.n_idx && !w.s.got_ready;
+                if w.ps[p].alive && !(self.ready_gap_safe && in_ready_gap) {
                     out.push(Act::Crash(Who::P(p)));
                 }
             }
@@ -1171,12 +1177,18 @@ impl Model for Proto {
                 let v = match who {
                     Who::S => Victim::S,
                     Who::P(p) => {
-                        if w.ps[p].succ.is_some() && !w.ps[p].bound {
-                            Victim::Successor {
-                                announced: w.ps[p].ready_sent,
+                        if w.report.is_some() {
+                            Victim::AtMostOne
+                        } else if p == w.n_idx {
+                            if w.s.got_ready {
+                                Victim::AtMostOne
+                            } else {
+                                Victim::Exact
                             }
+                        } else if p == w.o_idx && w.s.facts & F_SEAL_COMPLETE != 0 {
+                            Victim::Exact
                         } else {
-                            Victim::Incumbent
+                            Victim::AtMostOne
                         }
                     }
                 };
@@ -1245,7 +1257,7 @@ impl Model for Proto {
                     return true;
                 }
                 match w.report {
-                    Some(true) => !w.report_n_alive || Proto::serving(w, w.n_idx),
+                    Some(true) => Proto::serving(w, w.n_idx),
                     Some(false) => {
                         let o = w.o_idx;
                         if w.ps[o].alive {
@@ -1263,8 +1275,8 @@ impl Model for Proto {
                 }
                 let serving = (0..MAX_PROCS).filter(|&p| Proto::serving(w, p)).count();
                 match w.victim {
-                    Some(Victim::S | Victim::Successor { announced: false }) => serving == 1,
-                    _ => serving <= 1,
+                    Some(Victim::AtMostOne) => serving <= 1,
+                    _ => serving == 1,
                 }
             }),
             Property::always("L2 abort-restores", |m, w: &W| {
@@ -1560,6 +1572,7 @@ fn main_cfg() -> Proto {
         prompt_n: false,
         slow_restart: false,
         only_stale: None,
+        ready_gap_safe: false,
     }
 }
 
@@ -1596,6 +1609,7 @@ fn model_one_handoff_resume_hook_infallible() {
             ..main_cfg()
         },
         &[
+            "P10 reported-state-true",
             "L1 single-crash-converges",
             "L2b abort-restores-control-socket",
         ],
@@ -1604,7 +1618,8 @@ fn model_one_handoff_resume_hook_infallible() {
 }
 
 /// Timeouts fire only when nothing else can progress (a 2s flock wait never
-/// races a live N): L1 holds, which pins the L1 counterexample on that race.
+/// races a live N). What remains red is N dying between writing `Ready` and
+/// S reading it: S commits and N is gone (P10, L1).
 #[test]
 fn model_one_handoff_fair_timeouts() {
     check(
@@ -1614,7 +1629,7 @@ fn model_one_handoff_fair_timeouts() {
             resume_err: false,
             ..main_cfg()
         },
-        &[],
+        &["P10 reported-state-true", "L1 single-crash-converges"],
         &[
             "reach: aborted after Begin, O resumed",
             "reach: aborted, O's resume hook failed",
@@ -1695,7 +1710,7 @@ fn model_retry_slow_restart() {
             resume_err: false,
             ..main_cfg()
         },
-        &[],
+        &["P10 reported-state-true", "L1 single-crash-converges"],
         &[
             "reach: aborted after SealFailed",
             "reach: aborted after Begin, O resumed",
@@ -1720,6 +1735,8 @@ fn model_retry_after_restart() {
             ..main_cfg()
         },
         &[
+            // N died between writing `Ready` and S reading it.
+            "L1 single-crash-converges",
             // S restarted, its first handoff's N (alive, orphaned) takes the
             // flock when the second handoff's O releases it.
             "L3 retry-completes",
@@ -1763,6 +1780,13 @@ fn probe_configs() {
     probe("main", main_cfg());
     probe("infallible", infallible.clone());
     probe("fair", fair.clone());
+    probe(
+        "fair-ready-gap-safe",
+        Proto {
+            ready_gap_safe: true,
+            ..fair.clone()
+        },
+    );
     for kind in ["SealRequest", "Commit", "ResumeAfterAbort", "Begin"] {
         probe(
             &format!("stale-{kind}"),
