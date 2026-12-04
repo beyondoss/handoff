@@ -1,0 +1,62 @@
+//! A successor that holds the flock and never takes over (a hung init) must not
+//! leave the system with nothing serving: once the supervisor is gone, O waits
+//! out the handoff's bound, kills it (identity checked by start id), takes the
+//! flock back, republishes the control socket and resumes.
+
+use std::time::{Duration, Instant};
+
+use handoff_tests::{FlockState, fixture, points, read_marker_value};
+
+const SPAWN: Duration = Duration::from_secs(5);
+const HANDOFF: Duration = Duration::from_secs(15);
+
+#[test]
+fn o_reaps_a_hung_successor_after_the_supervisor_is_lost() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().spawn(SPAWN);
+    let o_pid = primitive.pid;
+
+    let exit = fx
+        .perform_handoff()
+        .successor_hangs_after_flock()
+        .deadline(Duration::from_secs(2))
+        .drain_grace(Duration::from_secs(1))
+        .crash_supervisor_at(points::S_AFTER_BEGIN_SENT)
+        .run(HANDOFF);
+    exit.assert_crashed_at(&fx, points::S_AFTER_BEGIN_SENT);
+    assert!(fx.wait_marker("successor-hung", Duration::from_secs(5)));
+    let n_pid: u32 = read_marker_value(&fx.markers, "successor-pid")
+        .expect("successor wrote its pid")
+        .parse()
+        .unwrap();
+    assert!(
+        matches!(fx.flock_state(), FlockState::Held { pid, alive: true } if pid as u32 == n_pid),
+        "the hung successor holds the flock"
+    );
+
+    // O waits for the bound (10s past the point it lost S), kills N and
+    // resumes.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        if matches!(fx.flock_state(), FlockState::Held { pid, alive: true } if pid as u32 == o_pid)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "O never took the flock back: {:?}",
+            fx.flock_state()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(fx.wait_marker("resume-called", Duration::from_secs(5)));
+    assert!(primitive.alive(), "O is serving again");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{n_pid}")).exists()
+            || std::fs::read_to_string(format!("/proc/{n_pid}/stat"))
+                .map(|s| s.contains(") Z"))
+                .unwrap_or(true),
+        "the hung successor was killed"
+    );
+    assert!(fx.control_socket_serves(), "O answers on the control socket");
+}

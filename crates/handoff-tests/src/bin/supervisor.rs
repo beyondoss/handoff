@@ -127,6 +127,10 @@ fn run() -> Result<ExitCode> {
                 std::env::var("HANDOFF_ACQUIRE_WAIT").unwrap_or_default(),
             ),
             (
+                "HANDOFF_HANG_AFTER_FLOCK".into(),
+                std::env::var("HANDOFF_HANG_AFTER_FLOCK").unwrap_or_default(),
+            ),
+            (
                 "HANDOFF_READY_DELAY_MS".into(),
                 std::env::var("HANDOFF_READY_DELAY_MS").unwrap_or_default(),
             ),
