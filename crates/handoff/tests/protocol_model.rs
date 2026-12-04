@@ -2167,6 +2167,57 @@ fn model_retry_after_restart() {
     );
 }
 
+/// The deep run: three crashes, two faults, two handoffs (a supervisor
+/// restart between them), timers free. Prints the unique state count and each
+/// property's verdict without asserting (the verdicts are recorded in
+/// ARCHITECTURE.md). Not in CI: run with `--ignored --nocapture`, under a
+/// memory cap. `DEEP_CRASHES` / `DEEP_FAULTS` lower the bound to find the
+/// largest one that fits.
+#[test]
+#[ignore = "deep run, minutes and gigabytes; see its doc"]
+fn deep_three_crashes_two_faults_two_handoffs() {
+    let env = |k: &str, d: u8| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let proto = Proto {
+        max_crashes: env("DEEP_CRASHES", 3),
+        max_faults: env("DEEP_FAULTS", 2),
+        max_handoffs: 2,
+        restart: true,
+        retry: true,
+        ..main_cfg()
+    };
+    let (c, f) = (proto.max_crashes, proto.max_faults);
+    let started = std::time::Instant::now();
+    let checker = proto.checker().threads(4).spawn_bfs().join();
+    eprintln!(
+        "[deep {c}c {f}f 2h] unique states: {} ({:.0}s)",
+        checker.unique_state_count(),
+        started.elapsed().as_secs_f64()
+    );
+    for p in checker.model().properties() {
+        let found = checker.discovery(p.name).is_some();
+        let verdict = match (&p.expectation, found) {
+            (stateright::Expectation::Sometimes, true) => "reached",
+            (stateright::Expectation::Sometimes, false) => "NOT REACHED",
+            (_, true) => "RED",
+            (_, false) => "green",
+        };
+        eprintln!("[deep {c}c {f}f 2h] {:<46} {verdict}", p.name);
+        if verdict == "RED"
+            && std::env::var_os("DEEP_SHOW").is_some()
+            && let Some(path) = checker.discovery(p.name)
+        {
+            for (i, a) in path.into_actions().iter().enumerate() {
+                eprintln!("    {i:>2}. {a:?}");
+            }
+        }
+    }
+}
+
 /// Mutation probe (see ARCHITECTURE.md): prints the red properties per
 /// configuration without asserting. Run with `--ignored --nocapture`.
 #[test]
