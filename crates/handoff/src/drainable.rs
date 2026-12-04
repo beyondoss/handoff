@@ -56,13 +56,13 @@ pub trait Drainable: Send + Sync {
     fn snapshot_state(&self) -> StateSnapshot;
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DrainReport {
     pub open_conns_remaining: u32,
     pub accept_closed: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SealReport {
     pub last_revision_per_shard: Vec<u64>,
     pub data_dir_fingerprint: [u8; 32],
@@ -75,7 +75,7 @@ pub struct StateSnapshot {
     pub last_revision_per_shard: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ReadinessSnapshot {
     pub listening_on: Vec<String>,
     pub healthz_ok: bool,

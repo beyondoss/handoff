@@ -11,6 +11,7 @@
 //! consumer should exit the process. Other terminal conditions (errors,
 //! aborted handoffs that resumed) cause `serve` to keep accepting.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -18,16 +19,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::crash::points;
 use crate::crash_here;
 use crate::drainable::Drainable;
 use crate::error::{Error, Result};
 use crate::frame::{FrameAccumulator, write_frame};
+use crate::kernel::incumbent as ik;
 use crate::lock::DataDirLock;
 use crate::metrics::events;
 use crate::protocol::{
-    Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version,
-    short_name,
+    Capabilities, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
 };
 use crate::sock;
 use crate::util::now_unix_ms;
@@ -222,29 +222,6 @@ fn classify_accept_error(e: &std::io::Error) -> AcceptFailure {
     }
 }
 
-/// What happened to one supervisor session.
-enum SessionOutcome {
-    /// Handoff committed — N is now the writer; this process should exit.
-    Committed,
-    /// Session closed cleanly without a commit (e.g. cancellation, idle
-    /// disconnect, abort with resume). Keep accepting.
-    Closed,
-}
-
-/// Per-supervisor-session state. Lives entirely inside `handle_session`; the
-/// fields move together through `run_session_loop`, so grouping them keeps
-/// the invariants explicit (no `&mut bool` triplets passed across the call
-/// boundary).
-#[derive(Default)]
-struct SessionState {
-    active: Option<HandoffId>,
-    sealed: bool,
-    /// True once `drainable.drain` returned successfully for the current
-    /// `active` handoff. Used to decide whether the consumer needs a
-    /// `resume_after_abort` to restart accepting on any non-Commit exit.
-    drained: bool,
-}
-
 impl Incumbent {
     /// Bind the control socket for **cold-start** use only.
     ///
@@ -287,6 +264,7 @@ impl Incumbent {
 
     pub fn serve<D: Drainable + 'static>(mut self, drainable: D) -> Result<()> {
         let mut backoff = ACCEPT_BACKOFF_MIN;
+        let mut kernel = ik::State::new();
         loop {
             let (stream, _addr) = match self.listener.accept() {
                 Ok(x) => {
@@ -317,43 +295,19 @@ impl Incumbent {
                 tracing::warn!(error = %e, "rejecting control connection");
                 continue;
             }
-            match self.handle_session(stream, &drainable) {
-                Ok(SessionOutcome::Committed) => {
+            // Hello/HelloAck is the connection's I/O; whether it worked is the
+            // kernel's first event.
+            let (session, first, err) = match self.open_session(stream) {
+                Ok(s) => (Some(s), ik::Event::Connected, None),
+                Err(e) => (None, ik::Event::ConnectFailed, Some(e)),
+            };
+            match self.drive(&mut kernel, first, session, err, &drainable) {
+                Driven::Next => continue,
+                Driven::Committed => {
                     tracing::info!("handoff committed; incumbent exiting serve loop");
                     return Ok(());
                 }
-                Ok(SessionOutcome::Closed) => continue,
-                Err(e) => {
-                    tracing::error!(error = %e, "handoff session ended with error");
-                    // If we sealed but didn't commit, try to resume so we keep serving.
-                    if self.lock.is_none() {
-                        match acquire_with_short_retry(&self.data_dir, RESUME_FLOCK_TIMEOUT) {
-                            Ok(lock) => {
-                                self.lock = Some(lock);
-                                if let Err(e2) = drainable.resume_after_abort() {
-                                    tracing::error!(
-                                        error = %e2,
-                                        "resume_after_abort failed after session error"
-                                    );
-                                }
-                            }
-                            Err(e2) => {
-                                // The terminal condition is the flock
-                                // re-acquire failure — surface that to the
-                                // caller rather than the upstream session
-                                // error, since this is what actually prevents
-                                // recovery. The session error is already in
-                                // the log immediately above.
-                                tracing::error!(
-                                    error = %e2,
-                                    "failed to re-acquire flock after session error; \
-                                     incumbent cannot resume"
-                                );
-                                return Err(e2);
-                            }
-                        }
-                    }
-                }
+                Driven::LockLost(e) => return Err(e),
             }
         }
     }
@@ -375,11 +329,8 @@ impl Incumbent {
         Ok(())
     }
 
-    fn handle_session<D: Drainable>(
-        &mut self,
-        mut stream: UnixStream,
-        drainable: &D,
-    ) -> Result<SessionOutcome> {
+    /// Exchange Hello/HelloAck with the supervisor.
+    fn open_session(&self, stream: UnixStream) -> Result<Session> {
         // Incumbent identifies itself first.
         let our_hello = Message::Hello {
             role: Side::Incumbent,
@@ -402,7 +353,7 @@ impl Incumbent {
         // the remaining bytes as the next frame's length.
         let mut acc = FrameAccumulator::new();
         stream.set_read_timeout(Some(HELLO_READ_TIMEOUT))?;
-        let read_result = acc.poll_read(&mut stream);
+        let read_result = acc.poll_read(&mut &stream);
         let _ = stream.set_read_timeout(None);
         let (_v, ack) = match read_result {
             Ok(Some(x)) => x,
@@ -421,232 +372,221 @@ impl Incumbent {
             )?,
             other => return Err(Error::UnexpectedMessage(short_name(&other))),
         };
-
-        let mut state = SessionState::default();
-        let outcome = self.run_session_loop(&mut stream, &mut acc, chosen, drainable, &mut state);
-
-        // Drain-without-commit cleanup. The consumer stopped accepting when we
-        // called `drain`; we need to tell them to start again before we leave
-        // the session.
-        let committed = matches!(outcome, Ok(SessionOutcome::Committed));
-        if state.drained
-            && !state.sealed
-            && !committed
-            && let Err(e) = drainable.resume_after_abort()
-        {
-            tracing::error!(
-                error = %e,
-                "resume_after_abort during drained-session cleanup failed"
-            );
-        }
-        outcome
+        Ok(Session {
+            stream,
+            acc,
+            chosen,
+        })
     }
 
-    fn run_session_loop<D: Drainable>(
+    /// Run the incumbent kernel from `first` until `serve` should accept again
+    /// or return, executing every action it emits. Owns all I/O; every
+    /// decision, including the cleanup resume and the flock re-acquire after a
+    /// session error, comes from [`ik::step`].
+    fn drive<D: Drainable>(
         &mut self,
-        stream: &mut UnixStream,
-        acc: &mut FrameAccumulator,
-        chosen: u16,
+        kernel: &mut ik::State,
+        first: ik::Event,
+        mut session: Option<Session>,
+        mut last_err: Option<Error>,
         drainable: &D,
-        state: &mut SessionState,
-    ) -> Result<SessionOutcome> {
+    ) -> Driven {
+        let (next, actions) = ik::step(std::mem::take(kernel), first);
+        *kernel = next;
+        let mut pending: VecDeque<ik::Action> = actions.into();
         loop {
-            // No read timeout is armed here, so `poll_read` blocks until a
-            // whole frame arrives; `Ok(None)` is unreachable but is treated
-            // as "keep waiting" rather than asserted away.
-            let (_v, msg) = match acc.poll_read(stream) {
-                Ok(Some(x)) => x,
-                Ok(None) => continue,
-                Err(Error::Io(e))
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    // Supervisor disconnected. If we sealed, surface as an
-                    // error so the serve() loop re-acquires the flock. If we
-                    // only drained, the outer cleanup will run resume.
-                    if state.sealed {
-                        return Err(Error::Protocol(
-                            "supervisor disconnected after seal; resuming".into(),
-                        ));
-                    }
-                    return Ok(SessionOutcome::Closed);
+            let action = pending
+                .pop_front()
+                .expect("BUG: incumbent kernel batch ended without a result-yielding action");
+            let event = match action {
+                ik::Action::ReadFrame => {
+                    let s = session.as_mut().expect("BUG: read without a session");
+                    Some(read_event(s, &mut last_err))
                 }
-                Err(e) => return Err(e),
-            };
-
-            match msg {
-                Message::PrepareHandoff {
-                    handoff_id,
-                    deadline_ms,
-                    drain_grace_ms,
-                    ..
-                } => {
-                    if let Some(existing) = state.active
-                        && existing != handoff_id
-                    {
-                        return Err(Error::HandoffInProgress);
-                    }
-                    state.active = Some(handoff_id);
-                    let now = Instant::now();
-                    let deadline = now + Duration::from_millis(drain_grace_ms.min(deadline_ms));
-                    tracing::info!(
-                        target: events::PREPARE,
-                        %handoff_id, "drain start"
-                    );
+                ik::Action::CallDrain { budget_ms } => {
+                    let s = session.as_ref().expect("BUG: drain without a session");
+                    let id = kernel.session.active;
+                    tracing::info!(target: events::PREPARE, handoff_id = ?id, "drain start");
                     // Heartbeats during drain: the consumer's `drain` may
                     // block for many seconds (drain in-flight requests,
-                    // fsync, …). A background thread emits Heartbeat
-                    // frames so the supervisor's liveness timer stays
-                    // fresh; without this, slow-but-progressing drains
-                    // would trip the supervisor's per-recv timeout.
-                    let report = run_with_heartbeats(stream, chosen, || drainable.drain(deadline))?;
-                    state.drained = true;
-                    tracing::info!(
-                        target: events::DRAINED,
-                        %handoff_id, open_conns_remaining = report.open_conns_remaining,
-                        "drain done"
-                    );
-                    write_frame(
-                        stream,
-                        chosen,
-                        &Message::Drained {
-                            open_conns_remaining: report.open_conns_remaining,
-                            accept_closed: report.accept_closed,
-                        },
-                    )?;
-                    crash_here!(points::O_AFTER_DRAINED_SENT);
-                }
-                Message::SealRequest { handoff_id } => {
-                    if state.active != Some(handoff_id) {
-                        return Err(Error::UnexpectedMessage("SealRequest for unknown id"));
+                    // fsync, …). A background thread emits Heartbeat frames
+                    // so the supervisor's liveness timer stays fresh; without
+                    // this, slow-but-progressing drains would trip the
+                    // supervisor's per-recv timeout.
+                    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+                    match run_with_heartbeats(&s.stream, s.chosen, || drainable.drain(deadline)) {
+                        Ok(report) => {
+                            tracing::info!(
+                                target: events::DRAINED,
+                                open_conns_remaining = report.open_conns_remaining,
+                                "drain done"
+                            );
+                            Some(ik::Event::DrainOk(report))
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            Some(ik::Event::DrainErr)
+                        }
                     }
-                    tracing::info!(
-                        target: events::SEAL,
-                        %handoff_id, "seal start"
-                    );
+                }
+                ik::Action::CallSeal => {
+                    let s = session.as_ref().expect("BUG: seal without a session");
+                    tracing::info!(target: events::SEAL, handoff_id = ?kernel.session.active, "seal start");
                     // Heartbeats during seal: the consumer's `seal` is
                     // commonly the longest hook in a handoff (flush, fsync,
                     // footer-write per shard). A background thread emits
                     // Heartbeat frames so the supervisor's liveness timer
                     // doesn't trip just because seal is slow — only if O
                     // becomes genuinely unresponsive.
-                    let seal_outcome = run_with_heartbeats(stream, chosen, || drainable.seal());
-                    match seal_outcome {
-                        Ok(report) => {
-                            // Release the flock immediately on seal success — N
-                            // will acquire it. We continue serving reads until Commit.
-                            self.lock.take();
-                            state.sealed = true;
-                            crash_here!(points::O_AFTER_SEAL_FLOCK_RELEASED);
-                            tracing::info!(
-                                target: events::SEAL_COMPLETE,
-                                %handoff_id, "seal complete; flock released"
-                            );
-                            write_frame(
-                                stream,
-                                chosen,
-                                &Message::SealComplete {
-                                    handoff_id,
-                                    last_revision_per_shard: report.last_revision_per_shard,
-                                    data_dir_fingerprint: report.data_dir_fingerprint,
-                                },
-                            )?;
-                            crash_here!(points::O_AFTER_SEAL_COMPLETE_SENT);
-                        }
+                    match run_with_heartbeats(&s.stream, s.chosen, || drainable.seal()) {
+                        Ok(report) => Some(ik::Event::SealOk(report)),
                         Err(e) => {
                             tracing::error!(
-                                %handoff_id, error = %e, "seal failed; remaining as incumbent"
+                                handoff_id = ?kernel.session.active, error = %e,
+                                "seal failed; remaining as incumbent"
                             );
-                            write_frame(
-                                stream,
-                                chosen,
-                                &Message::SealFailed {
-                                    handoff_id,
-                                    error: format!("{e}"),
-                                    partial_state: String::new(),
-                                },
-                            )?;
-                            // Lock still held; restart the consumer's accept
-                            // loop so it can serve while we wait for a retry.
-                            drainable.resume_after_abort()?;
-                            state.drained = false;
-                            state.active = None;
+                            let text = format!("{e}");
+                            last_err = Some(e);
+                            Some(ik::Event::SealErr(text))
                         }
                     }
                 }
-                Message::Commit { handoff_id } => {
-                    if state.active != Some(handoff_id) {
-                        return Err(Error::UnexpectedMessage("Commit for unknown id"));
+                ik::Action::CallResume => match drainable.resume_after_abort() {
+                    Ok(()) => Some(ik::Event::ResumeOk),
+                    Err(e) => {
+                        tracing::error!(error = %e, "resume_after_abort failed");
+                        last_err = Some(e);
+                        Some(ik::Event::ResumeErr)
                     }
-                    if !state.sealed {
-                        return Err(Error::Protocol("Commit before SealComplete".into()));
+                },
+                ik::Action::AcquireLock { retry } => {
+                    let acquired = if retry {
+                        acquire_with_short_retry(&self.data_dir, RESUME_FLOCK_TIMEOUT)
+                    } else {
+                        DataDirLock::acquire(&self.data_dir)
+                    };
+                    match acquired {
+                        Ok(lock) => {
+                            self.lock = Some(lock);
+                            Some(ik::Event::AcquireOk)
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            Some(ik::Event::AcquireErr)
+                        }
                     }
-                    tracing::info!(
-                        target: events::COMMIT,
-                        %handoff_id, "handoff committed"
+                }
+                ik::Action::ReleaseLock => {
+                    // N acquires it next; we keep serving reads until Commit.
+                    self.lock.take();
+                    tracing::info!(target: events::SEAL_COMPLETE, "seal complete; flock released");
+                    None
+                }
+                ik::Action::Send(msg) => {
+                    let s = session.as_ref().expect("BUG: send without a session");
+                    match write_frame(&s.stream, s.chosen, &msg) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            last_err = Some(e);
+                            Some(ik::Event::SendFailed)
+                        }
+                    }
+                }
+                ik::Action::SendHeartbeat => {
+                    let s = session.as_ref().expect("BUG: heartbeat without a session");
+                    let hb = Message::Heartbeat {
+                        ts_ms: now_unix_ms(),
+                    };
+                    match write_frame(&s.stream, s.chosen, &hb) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            last_err = Some(e);
+                            Some(ik::Event::SendFailed)
+                        }
+                    }
+                }
+                ik::Action::Crash(point) => {
+                    crash_here!(point);
+                    None
+                }
+                ik::Action::SessionError(reason) => {
+                    match last_err.as_ref() {
+                        Some(e) => {
+                            tracing::error!(error = %e, %reason, "handoff session ended with error")
+                        }
+                        None => tracing::error!(%reason, "handoff session ended with error"),
+                    }
+                    None
+                }
+                ik::Action::EndSession(outcome) => {
+                    if outcome == ik::Outcome::Committed {
+                        tracing::info!(target: events::COMMIT, "handoff committed");
+                    }
+                    None
+                }
+                ik::Action::CloseStream => {
+                    session = None;
+                    None
+                }
+                ik::Action::NextSession => return Driven::Next,
+                ik::Action::Exit(ik::ExitKind::Committed) => return Driven::Committed,
+                ik::Action::Exit(ik::ExitKind::LockLost) => {
+                    // The terminal condition is the flock re-acquire failure:
+                    // surface that to the caller rather than the upstream
+                    // session error, since this is what actually prevents
+                    // recovery. The session error is already in the log.
+                    let e = last_err
+                        .take()
+                        .expect("BUG: LockLost without an acquire error");
+                    tracing::error!(
+                        error = %e,
+                        "failed to re-acquire flock after session error; incumbent cannot resume"
                     );
-                    crash_here!(points::O_AFTER_COMMIT_RECV);
-                    return Ok(SessionOutcome::Committed);
+                    return Driven::LockLost(e);
                 }
-                Message::ResumeAfterAbort { handoff_id } => {
-                    if state.active != Some(handoff_id) {
-                        return Err(Error::UnexpectedMessage("Resume for unknown id"));
-                    }
-                    if state.sealed {
-                        // Re-acquire the flock first — N is dead so it has
-                        // been released. Doing acquire before resume means
-                        // that if acquire fails, the serve loop's recovery
-                        // path will invoke resume exactly once on retry
-                        // rather than producing a double-resume.
-                        let lock = DataDirLock::acquire(&self.data_dir)?;
-                        self.lock = Some(lock);
-                        drainable.resume_after_abort()?;
-                        state.sealed = false;
-                        state.drained = false;
-                        tracing::info!(
-                            target: events::RESUME,
-                            %handoff_id, "resumed after abort; flock re-acquired"
-                        );
-                    } else if state.drained {
-                        drainable.resume_after_abort()?;
-                        state.drained = false;
-                    }
-                    state.active = None;
-                }
-                Message::Abort { handoff_id, reason } => {
-                    if state.active != Some(handoff_id) {
-                        return Err(Error::UnexpectedMessage("Abort for unknown id"));
-                    }
-                    tracing::warn!(
-                        target: events::ABORT,
-                        %handoff_id, reason, "handoff aborted"
-                    );
-                    if state.sealed {
-                        // Acquire first, then resume — see the matching
-                        // comment in the `ResumeAfterAbort` arm above.
-                        let lock = DataDirLock::acquire(&self.data_dir)?;
-                        self.lock = Some(lock);
-                        drainable.resume_after_abort()?;
-                        state.sealed = false;
-                        state.drained = false;
-                    } else if state.drained {
-                        drainable.resume_after_abort()?;
-                        state.drained = false;
-                    }
-                    state.active = None;
-                }
-                Message::Heartbeat { .. } => {
-                    write_frame(
-                        stream,
-                        chosen,
-                        &Message::Heartbeat {
-                            ts_ms: now_unix_ms(),
-                        },
-                    )?;
-                }
-                other => return Err(Error::UnexpectedMessage(short_name(&other))),
+            };
+            if let Some(event) = event {
+                let (next, actions) = ik::step(std::mem::take(kernel), event);
+                *kernel = next;
+                pending = actions.into();
+            }
+        }
+    }
+}
+
+/// One live supervisor connection.
+struct Session {
+    stream: UnixStream,
+    acc: FrameAccumulator,
+    chosen: ProtoVersion,
+}
+
+/// What `serve` does after `drive` returns.
+enum Driven {
+    Next,
+    Committed,
+    LockLost(Error),
+}
+
+/// Read one frame. No read timeout is armed, so `poll_read` blocks until a
+/// whole frame arrives; `Ok(None)` is unreachable but is treated as "keep
+/// waiting" rather than asserted away.
+fn read_event(s: &mut Session, last_err: &mut Option<Error>) -> ik::Event {
+    loop {
+        match s.acc.poll_read(&mut &s.stream) {
+            Ok(Some((_v, msg))) => return ik::Event::Frame(msg),
+            Ok(None) => continue,
+            Err(Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                ) =>
+            {
+                return ik::Event::Eof;
+            }
+            Err(e) => {
+                *last_err = Some(e);
+                return ik::Event::ReadFailed;
             }
         }
     }

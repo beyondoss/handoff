@@ -21,7 +21,7 @@ use crate::protocol::HandoffId;
 /// by the supervisor for crash-recovery diagnostics — not the in-memory
 /// state machine. Each variant maps 1:1 to a transition documented in
 /// `ARCHITECTURE.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Phase {
     /// `Hello`/`HelloAck` exchanged with both peers; no protocol message
     /// sent or received yet.

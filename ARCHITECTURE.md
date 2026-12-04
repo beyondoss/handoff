@@ -211,6 +211,14 @@ See `lock.rs:acquire_or_break_stale()`.
 
 **Filesystem requirement.** `flock(2)` excludes only the contenders a single kernel sees. Local filesystems (ext4, xfs, btrfs, zfs, apfs, ufs) are the supported configuration; NFS, CIFS/SMB, 9p, and FUSE without lock forwarding either emulate `flock` with different (per-process) semantics or degrade to a purely local lock that two hosts will both "acquire". Two containers bind-mounting one host directory are fine (same kernel); two hosts sharing network storage are not. A lock that does not exclude produces exactly the two-writer failure this crate exists to prevent, and the holder cannot detect it — put the data directory on a local filesystem.
 
+## Decision kernels
+
+Every protocol decision is a pure function `step(state, event) -> (state, Vec<Action>)` in `crates/handoff/src/kernel/`: the incumbent's session loop and `serve` recovery, the supervisor's phases and `resume_from_journal`, and the successor's handshake, `wait_for_begin` and `announce_ready`. The shells (`incumbent.rs`, `supervisor.rs`, `role.rs`) own sockets, the child process, the journal file, heartbeat threads and every timeout. They turn what happened into an `Event`, call `step`, and execute every returned `Action`; there is no branch in a shell that the kernel lacks (a best-effort action is the kernel's decision that its failure does not matter).
+
+Batch rules, shared by the three kernels: the actions of one step run in order; a succeeding action without a payload lets the batch continue; a failing action produces its failure event and discards the rest of the batch (what `?` did before the extraction); a result-yielding action (hook call, read, connect, flock acquire) is last in its batch and produces exactly one event. Crash-injection points are kernel actions (`Action::Crash`), so their order relative to the other actions is the kernel's.
+
+Two shapes the kernels make explicit that the old inline code left implicit: the incumbent's cleanup `resume_after_abort` and the flock re-acquire after a session error are `serve`-level decisions taken after `EndSession`, and the supervisor's `ChildGuard` kill is an action (`KillChild`) before every error return; the guard's `Drop` only covers a panic.
+
 ## State Machine
 
 ### Journal phase machine (supervisor-side)
@@ -350,10 +358,11 @@ The socket path alone is not treated as the boundary, though. Filesystem permiss
 | `crates/handoff/src/protocol.rs` | Wire message enum + framing constants; `negotiate_version()` |
 | `crates/handoff/src/frame.rs` | `read_message` / `write_message` / `write_frame`; `FrameAccumulator` (resumable reads); 1 MiB frame cap |
 | `crates/handoff/src/sock.rs` | Unix-socket mechanics: `sun_path` validation, atomic `0600` bind, peer-uid lookup, FD flag normalization, SIGPIPE-safe writes |
-| `crates/handoff/src/supervisor.rs` | `Supervisor::perform_handoff()`; `ChildGuard`; journal writes; `spawn_successor()` pre_exec dance |
-| `crates/handoff/src/incumbent.rs` | `Incumbent::serve()`; per-session state machine; flock release on seal |
+| `crates/handoff/src/kernel/` | The decision kernels: pure `step(state, event) -> (state, Vec<Action>)` for O (`incumbent.rs`), S (`supervisor.rs`) and N (`successor.rs`). No I/O, no clock. See "Decision kernels" |
+| `crates/handoff/src/supervisor.rs` | Shell for S: executes the supervisor kernel's actions (`perform_handoff()`, `resume_from_journal()`); `ChildGuard`; journal writes; `spawn_successor()` pre_exec dance |
+| `crates/handoff/src/incumbent.rs` | Shell for O: `Incumbent::serve()` accepts, runs Hello, then executes the incumbent kernel's actions; heartbeat threads |
 | `crates/handoff/src/drainable.rs` | `Drainable` trait + report types (`DrainReport`, `SealReport`, `StateSnapshot`) |
-| `crates/handoff/src/role.rs` | `detect_role()`; successor typestate chain (`Successor → HandshookSuccessor → BegunSuccessor`); `InheritedListeners` |
+| `crates/handoff/src/role.rs` | `detect_role()`; successor typestate chain  (`Successor → HandshookSuccessor → BegunSuccessor`); `InheritedListeners` |
 | `crates/handoff/src/lock.rs` | `DataDirLock` RAII flock; `acquire_or_break_stale()` |
 | `crates/handoff/src/state.rs` | `StateJournal` + `Phase`; atomic write-rename persistence |
 | `crates/handoff/src/error.rs` | `Error` enum; `mpsc` channel conversions |

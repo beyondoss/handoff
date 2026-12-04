@@ -1,0 +1,408 @@
+//! S-side decisions: the phases of `perform_handoff` and `resume_from_journal`.
+//!
+//! The shell (`crate::supervisor`) owns the sockets, the child process, the
+//! journal file and every timeout. It reports what happened as an [`Event`]
+//! and executes each [`Action`] the kernel returns.
+
+use crate::crash::points;
+use crate::error::Error;
+use crate::protocol::{HandoffId, Message, short_name};
+use crate::state::Phase;
+
+/// Which peer an action addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Peer {
+    /// The incumbent.
+    O,
+    /// The successor.
+    N,
+}
+
+/// The frame a read is waiting for. The shell derives the phase deadline
+/// from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Awaiting {
+    Drained,
+    SealComplete,
+    Ready,
+}
+
+/// Why `perform_handoff` returns `Err`. The shell maps each to an `Error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Failure {
+    /// A connect, read, write, spawn or journal step failed; the shell holds
+    /// the error.
+    Io,
+    Unexpected(&'static str),
+    Timeout(&'static str),
+}
+
+/// How `perform_handoff` ends.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Done {
+    Committed,
+    Aborted(String),
+    Err(Failure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Connect to O and exchange Hello. Result-yielding: `Done` or `StepFailed`.
+    ConnectO,
+    /// Create the socketpair and spawn N. Result-yielding: `Spawned` or `StepFailed`.
+    SpawnN,
+    /// Hello/HelloAck with N, checking its pid. Result-yielding: `Done` or `StepFailed`.
+    HelloN,
+    /// Persist `phase`. Failure yields `JournalFailed`.
+    Journal(Phase),
+    /// Persist `phase`; a failure is logged and ignored.
+    JournalBestEffort(Phase),
+    /// Delete the journal; a failure is logged and ignored.
+    JournalClear,
+    /// Send `PrepareHandoff` to O with the remaining budget. Failure yields `SendFailed`.
+    SendPrepare,
+    /// Send to a peer. Failure yields `SendFailed`.
+    Send(Peer, Message),
+    /// Send to a peer; a failure is logged and ignored.
+    SendBestEffort(Peer, Message),
+    /// Start reading frames from `peer` with the phase deadline for
+    /// `awaiting`. Result-yielding: `Recv`, `ReadFailed` or `Timeout`.
+    Read {
+        peer: Peer,
+        awaiting: Awaiting,
+    },
+    /// Read the next frame under the same deadline. Same events as `Read`.
+    ReadMore,
+    /// Kill and reap N.
+    KillChild,
+    /// Hand N to the caller; it is now the new incumbent.
+    DisarmChild,
+    Crash(&'static str),
+    /// `perform_handoff` returns.
+    Return(Done),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Event {
+    /// ConnectO or HelloN succeeded.
+    Done,
+    Spawned,
+    /// ConnectO, SpawnN or HelloN failed.
+    StepFailed,
+    JournalFailed,
+    SendFailed(String),
+    Recv(Message),
+    ReadFailed(String),
+    /// A read gave up: the wall-clock budget elapsed, or the peer was silent
+    /// past the liveness bound (`wall_clock == false`).
+    Timeout {
+        wall_clock: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Wait {
+    Start,
+    Connect,
+    Spawn,
+    HelloN,
+    ReadDrained,
+    ReadSeal,
+    /// `Begin` was sent (or its send failed) and `Ready` is being awaited.
+    ReadReady,
+    /// The abort tail: `ResumeAfterAbort` to O, journal, clear.
+    AbortTail,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct State {
+    pub wait: Wait,
+    pub id: HandoffId,
+    /// N is spawned and the guard has not yet been killed or disarmed.
+    pub child_armed: bool,
+}
+
+pub fn start(id: HandoffId) -> (State, Vec<Action>) {
+    (
+        State {
+            wait: Wait::Connect,
+            id,
+            child_armed: false,
+        },
+        vec![Action::ConnectO],
+    )
+}
+
+/// An error return. N dies with it if it exists.
+fn die(s: &mut State, a: &mut Vec<Action>, f: Failure) {
+    if s.child_armed {
+        a.push(Action::KillChild);
+        s.child_armed = false;
+    }
+    a.push(Action::Return(Done::Err(f)));
+    s.wait = Wait::Finished;
+}
+
+fn abort_n(a: &mut Vec<Action>, id: HandoffId, reason: &str) {
+    a.push(Action::SendBestEffort(
+        Peer::N,
+        Message::Abort {
+            handoff_id: id,
+            reason: reason.to_string(),
+        },
+    ));
+}
+
+/// Abort N, clear the journal, finish. O has already told us it keeps its
+/// writer (`SealFailed`) or is being given up on (timeout).
+fn abort_and_clear(s: &mut State, a: &mut Vec<Action>, reason: &str, done: Done) {
+    abort_n(a, s.id, reason);
+    a.push(Action::KillChild);
+    s.child_armed = false;
+    a.push(Action::JournalClear);
+    a.push(Action::Return(done));
+    s.wait = Wait::Finished;
+}
+
+/// Roll back after `Begin`: abort and kill N, tell O to resume.
+fn abort_after_begin(s: &mut State, a: &mut Vec<Action>, reason: String) {
+    abort_n(a, s.id, &reason);
+    a.push(Action::KillChild);
+    s.child_armed = false;
+    a.push(Action::Send(
+        Peer::O,
+        Message::ResumeAfterAbort { handoff_id: s.id },
+    ));
+    a.push(Action::Journal(Phase::ResumingAfterAbort));
+    a.push(Action::JournalClear);
+    a.push(Action::Return(Done::Aborted(reason)));
+    s.wait = Wait::AbortTail;
+}
+
+fn commit(s: &mut State, a: &mut Vec<Action>) {
+    a.push(Action::Crash(points::S_AFTER_READY_RECV));
+    // Disarm before the Commit write: a dead O must not get N killed.
+    a.push(Action::DisarmChild);
+    s.child_armed = false;
+    a.push(Action::SendBestEffort(
+        Peer::O,
+        Message::Commit { handoff_id: s.id },
+    ));
+    a.push(Action::Crash(points::S_AFTER_COMMIT_SENT));
+    a.push(Action::JournalBestEffort(Phase::Committed));
+    a.push(Action::JournalClear);
+    a.push(Action::Crash(points::S_AFTER_JOURNAL_CLEAR));
+    a.push(Action::Return(Done::Committed));
+    s.wait = Wait::Finished;
+}
+
+fn is_progress(m: &Message) -> bool {
+    matches!(m, Message::Heartbeat { .. } | Message::SealProgress { .. })
+}
+
+pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
+    let mut a = Vec::new();
+    let id = s.id;
+    match (s.wait.clone(), ev) {
+        (Wait::Connect, Event::Done) => {
+            a.push(Action::Crash(points::S_AFTER_O_HELLO));
+            a.push(Action::SpawnN);
+            s.wait = Wait::Spawn;
+        }
+        (Wait::Spawn, Event::Spawned) => {
+            s.child_armed = true;
+            a.push(Action::Crash(points::S_AFTER_SPAWN_SUCCESSOR));
+            a.push(Action::HelloN);
+            s.wait = Wait::HelloN;
+        }
+        (Wait::Connect | Wait::Spawn | Wait::HelloN, Event::StepFailed) => {
+            die(&mut s, &mut a, Failure::Io)
+        }
+        (Wait::HelloN, Event::Done) => {
+            a.push(Action::Crash(points::S_AFTER_N_HELLO));
+            a.push(Action::Journal(Phase::Negotiating));
+            a.push(Action::SendPrepare);
+            a.push(Action::Crash(points::S_AFTER_PREPARE_SENT));
+            a.push(Action::Read {
+                peer: Peer::O,
+                awaiting: Awaiting::Drained,
+            });
+            s.wait = Wait::ReadDrained;
+        }
+
+        // Phase 1: Drained.
+        (Wait::ReadDrained, Event::Recv(m)) if is_progress(&m) => a.push(Action::ReadMore),
+        (Wait::ReadDrained, Event::Recv(Message::Drained { .. })) => {
+            a.push(Action::Crash(points::S_AFTER_DRAINED_RECV));
+            a.push(Action::Journal(Phase::Draining));
+            a.push(Action::Send(
+                Peer::O,
+                Message::SealRequest { handoff_id: id },
+            ));
+            a.push(Action::Crash(points::S_AFTER_SEAL_REQUEST_SENT));
+            a.push(Action::Read {
+                peer: Peer::O,
+                awaiting: Awaiting::SealComplete,
+            });
+            s.wait = Wait::ReadSeal;
+        }
+        (Wait::ReadDrained, Event::Recv(other)) => {
+            die(&mut s, &mut a, Failure::Unexpected(short_name(&other)))
+        }
+        (Wait::ReadDrained, Event::Timeout { .. }) => {
+            die(&mut s, &mut a, Failure::Timeout("Drained"))
+        }
+
+        // Phase 2: SealComplete or SealFailed.
+        (Wait::ReadSeal, Event::Recv(m)) if is_progress(&m) => a.push(Action::ReadMore),
+        (
+            Wait::ReadSeal,
+            Event::Recv(Message::SealComplete {
+                handoff_id: got, ..
+            }),
+        ) if got == id => {
+            a.push(Action::Crash(points::S_AFTER_SEAL_COMPLETE_RECV));
+            a.push(Action::Journal(Phase::Sealing));
+            a.push(Action::Send(Peer::N, Message::Begin { handoff_id: id }));
+            a.push(Action::Crash(points::S_AFTER_BEGIN_SENT));
+            a.push(Action::Journal(Phase::AwaitingReady));
+            a.push(Action::Read {
+                peer: Peer::N,
+                awaiting: Awaiting::Ready,
+            });
+            s.wait = Wait::ReadReady;
+        }
+        (
+            Wait::ReadSeal,
+            Event::Recv(Message::SealFailed {
+                handoff_id: got,
+                error,
+                ..
+            }),
+        ) if got == id => {
+            // O kept its writer state and resumed itself. Only N is ours to undo.
+            let reason = format!("seal failed: {error}");
+            abort_and_clear(&mut s, &mut a, &reason, Done::Aborted(reason.clone()));
+        }
+        (Wait::ReadSeal, Event::Recv(other)) => {
+            die(&mut s, &mut a, Failure::Unexpected(short_name(&other)))
+        }
+        (Wait::ReadSeal, Event::Timeout { wall_clock }) => {
+            let reason = if wall_clock {
+                "seal phase timed out"
+            } else {
+                "incumbent unresponsive during seal"
+            };
+            abort_and_clear(
+                &mut s,
+                &mut a,
+                reason,
+                Done::Err(Failure::Timeout("SealComplete")),
+            );
+        }
+
+        // Phase 3: Ready. A failed `Begin` send lands in the same abort as a
+        // failed read: N is unreachable and O sealed, so O must be told to resume.
+        (Wait::ReadReady, Event::Recv(m)) if is_progress(&m) => a.push(Action::ReadMore),
+        (
+            Wait::ReadReady,
+            Event::Recv(Message::Ready {
+                handoff_id: got, ..
+            }),
+        ) if got == id => commit(&mut s, &mut a),
+        (
+            Wait::ReadReady,
+            Event::Recv(Message::Ready {
+                handoff_id: got, ..
+            }),
+        ) => {
+            let e = Error::Protocol(format!(
+                "Ready carries wrong handoff_id: got {got}, expected {id}"
+            ));
+            abort_after_begin(&mut s, &mut a, format!("ready read failed: {e}"));
+        }
+        (Wait::ReadReady, Event::Recv(other)) => {
+            let e = Error::UnexpectedMessage(short_name(&other));
+            abort_after_begin(&mut s, &mut a, format!("ready read failed: {e}"));
+        }
+        (Wait::ReadReady, Event::ReadFailed(e) | Event::SendFailed(e)) => {
+            abort_after_begin(&mut s, &mut a, format!("ready read failed: {e}"));
+        }
+        (Wait::ReadReady, Event::Timeout { .. }) => {
+            abort_after_begin(
+                &mut s,
+                &mut a,
+                "ready phase timed out waiting for Ready".to_string(),
+            );
+        }
+
+        (Wait::AbortTail, Event::SendFailed(_) | Event::JournalFailed) => {
+            a.push(Action::Return(Done::Err(Failure::Io)));
+            s.wait = Wait::Finished;
+        }
+
+        // Any read, write or journal failure before `Begin` ends the handoff.
+        (
+            Wait::ReadDrained | Wait::ReadSeal | Wait::ReadReady,
+            Event::ReadFailed(_) | Event::SendFailed(_) | Event::JournalFailed,
+        ) => die(&mut s, &mut a, Failure::Io),
+
+        (w, e) => unreachable!("supervisor kernel: event {e:?} while waiting for {w:?}"),
+    }
+    (s, a)
+}
+
+/// Decisions of `resume_from_journal`.
+pub mod resume {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Wait {
+        Read,
+        Probe,
+        Delete,
+        Finished,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub enum Event {
+        /// The journal read: `None` when there is no journal (or none configured).
+        Journal(Option<(HandoffId, Phase)>),
+        JournalReadFailed,
+        ProbeDone,
+        DeleteOk,
+        DeleteFailed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Action {
+        /// Result-yielding: `Journal` or `JournalReadFailed`.
+        ReadJournal,
+        /// Connect to O and drop the connection so its session-close path
+        /// runs. Best effort; yields `ProbeDone` either way.
+        ProbeIncumbent,
+        /// Result-yielding: `DeleteOk` or `DeleteFailed`.
+        DeleteJournal,
+        /// Return the journal that was read (`Ok(Some(..))`).
+        ReturnJournal,
+        ReturnNone,
+        ReturnErr,
+    }
+
+    pub fn start() -> (Wait, Vec<Action>) {
+        (Wait::Read, vec![Action::ReadJournal])
+    }
+
+    pub fn step(w: Wait, ev: Event) -> (Wait, Vec<Action>) {
+        match (w, ev) {
+            (Wait::Read, Event::Journal(None)) => (Wait::Finished, vec![Action::ReturnNone]),
+            (Wait::Read, Event::Journal(Some(_))) => (Wait::Probe, vec![Action::ProbeIncumbent]),
+            (Wait::Read, Event::JournalReadFailed) => (Wait::Finished, vec![Action::ReturnErr]),
+            (Wait::Probe, Event::ProbeDone) => (Wait::Delete, vec![Action::DeleteJournal]),
+            (Wait::Delete, Event::DeleteOk) => (Wait::Finished, vec![Action::ReturnJournal]),
+            (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
+            (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),
+        }
+    }
+}

@@ -11,6 +11,7 @@
 // ownership, so the invariant holds.
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -21,11 +22,11 @@ use std::time::{Duration, Instant};
 
 use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 
-use crate::crash::points;
 use crate::crash_here;
 use crate::error::{Error, Result};
 use crate::fd::pass_listener_fds_on_spawn;
 use crate::frame::{FrameAccumulator, read_message, write_frame};
+use crate::kernel::supervisor as sk;
 use crate::metrics::events;
 use crate::protocol::{
     HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
@@ -234,6 +235,9 @@ impl Supervisor {
         self
     }
 
+    /// Drive one handoff: the kernel ([`sk`]) decides every step and this
+    /// function executes the actions it returns (sockets, the child process,
+    /// the journal file and the clocks are the shell's).
     pub fn perform_handoff(&self, spec: SpawnSpec) -> Result<HandoffOutcome> {
         let _in_flight = self
             .in_flight
@@ -242,370 +246,25 @@ impl Supervisor {
 
         let handoff_id = HandoffId::new();
         let started_instant = Instant::now();
-        let started_unix_ms = now_unix_ms();
         let total_deadline_at = started_instant + spec.deadline;
-
-        // 1. Connect to O.
-        let mut o_stream = UnixStream::connect(&self.socket_path)?;
-        sock::configure_control_stream(&o_stream, sock::CONTROL_WRITE_TIMEOUT)?;
-        // One accumulator per stream, held for the whole handoff: it carries
-        // partial frames across the per-phase receive timeouts that are armed
-        // and disarmed below, so a reply split by a timeout boundary resumes
-        // instead of desynchronizing the stream.
-        let mut o_acc = FrameAccumulator::new();
-        let mut n_acc = FrameAccumulator::new();
-        let chosen_o = self.exchange_hello_as_supervisor(
-            &mut o_stream,
-            &mut o_acc,
+        let mut run = Run {
+            sup: self,
+            spec,
             handoff_id,
-            Side::Incumbent,
-            None,
-        )?;
-        crash_here!(points::S_AFTER_O_HELLO);
-
-        // 2. Create a socketpair for N's control channel.
-        let (s_end, n_end) = make_socketpair()?;
-        let n_end_raw = n_end.as_raw_fd();
-
-        // 3. Spawn N. We keep s_end; n_end becomes the child's HANDOFF_SOCK_FD.
-        let child = self.spawn_successor(&spec, n_end_raw)?;
-        let child_guard = ChildGuard::new(child);
-        let successor_pid = child_guard.id();
-        // Drop our parent-side copy of n_end now that the child has its own
-        // duplicate. The kernel keeps the socket alive via the child's FD.
-        drop(n_end);
-        crash_here!(points::S_AFTER_SPAWN_SUCCESSOR);
-
-        let mut n_stream = s_end;
-        sock::configure_control_stream(&n_stream, sock::CONTROL_WRITE_TIMEOUT)?;
-        // 4. Hello/HelloAck with N. Verify the child's announced PID matches
-        // the one we spawned.
-        let chosen_n = self.exchange_hello_as_supervisor(
-            &mut n_stream,
-            &mut n_acc,
-            handoff_id,
-            Side::Successor,
-            Some(successor_pid),
-        )?;
-        crash_here!(points::S_AFTER_N_HELLO);
-
-        self.journal_set(
-            handoff_id,
-            Phase::Negotiating,
-            successor_pid,
-            started_unix_ms,
-        )?;
-
-        // 5. PrepareHandoff → Drained.
-        let prepare_at = Instant::now();
-        // Send the budget *remaining*, not the raw configured duration: the
-        // hello exchange and successor spawn have already burned wall-clock
-        // time off the overall deadline, and we want O's view of the
-        // deadline to track ours. Floored at MIN_READ_TIMEOUT so O still
-        // has a usable budget if we cut it very close.
-        let deadline_ms = remaining_until(total_deadline_at).as_millis() as u64;
-        let drain_grace_ms = spec.drain_grace.as_millis() as u64;
-        tracing::info!(
-            target: events::PREPARE,
-            %handoff_id, successor_pid,
-            drain_grace_ms,
-            deadline_ms,
-            "prepare handoff"
-        );
-        write_frame(
-            &o_stream,
-            chosen_o,
-            &Message::PrepareHandoff {
-                handoff_id,
-                successor_pid,
-                deadline_ms,
-                drain_grace_ms,
-            },
-        )?;
-        crash_here!(points::S_AFTER_PREPARE_SENT);
-        // `drain_grace` is the budget we hand O for the entire drain
-        // phase: O may consume up to that long inside `Drainable::drain`
-        // before producing a `Drained` frame. Our read deadline must
-        // therefore exceed `drain_grace` by `WIRE_SLACK` — O's clock for
-        // the grace starts when it deserializes `PrepareHandoff`
-        // (T_s + δ_net), and the `Drained` it sends after running to that
-        // limit still has to traverse δ_net + δ_serialize on the way back.
-        // Per-recv liveness handles peer-dead detection inside
-        // `read_until`; the slack is specifically about not aborting a
-        // reply that's already on the wire.
-        let drained_msg = read_until(
-            &mut o_stream,
-            &mut o_acc,
-            spec.drain_grace + WIRE_SLACK,
-            "Drained",
-            |m| matches!(m, Message::Drained { .. }),
-        )?;
-        let (drained_open_conns, drained_accept_closed) = match &drained_msg {
-            Message::Drained {
-                open_conns_remaining,
-                accept_closed,
-            } => (*open_conns_remaining, *accept_closed),
-            _ => unreachable!("read_until predicate restricts variant"),
+            started_instant,
+            started_unix_ms: now_unix_ms(),
+            total_deadline_at,
+            o: None,
+            n: None,
+            guard: None,
+            child: None,
+            successor_pid: 0,
+            reading: sk::Peer::O,
+            read_deadline: started_instant,
+            seal_wait: false,
+            last_err: None,
         };
-        tracing::info!(
-            target: events::DRAINED,
-            %handoff_id,
-            open_conns_remaining = drained_open_conns,
-            accept_closed = drained_accept_closed,
-            drain_seconds = prepare_at.elapsed().as_secs_f64(),
-            "drain complete"
-        );
-        crash_here!(points::S_AFTER_DRAINED_RECV);
-        self.journal_set(handoff_id, Phase::Draining, successor_pid, started_unix_ms)?;
-
-        // 6. SealRequest → SealComplete (or SealFailed).
-        let seal_at = Instant::now();
-        tracing::info!(target: events::SEAL, %handoff_id, "seal request");
-        write_frame(&o_stream, chosen_o, &Message::SealRequest { handoff_id })?;
-        crash_here!(points::S_AFTER_SEAL_REQUEST_SENT);
-        // Seal-wait loop. Same two-tier timeout as `read_until`: per-recv
-        // capped at LIVENESS_TIMEOUT (heartbeats reset it), wall-clock
-        // capped by `total_deadline_at + WIRE_SLACK`. The slack covers a
-        // `SealComplete` that's already on the wire when the overall
-        // deadline expires — `seal()` runs without an internal deadline,
-        // so it can land its reply arbitrarily close to the cap.
-        // `SealProgress` and `Heartbeat` frames are both progress signals.
-        let seal_read_deadline = total_deadline_at + WIRE_SLACK;
-        let seal_outcome: std::result::Result<(), String> = loop {
-            let now = Instant::now();
-            if now >= seal_read_deadline {
-                let _ = o_stream.set_read_timeout(None);
-                send_best_effort_abort(
-                    &mut n_stream,
-                    chosen_n,
-                    handoff_id,
-                    "seal phase timed out".into(),
-                );
-                child_guard.kill_and_reap();
-                self.journal_clear();
-                return Err(Error::Timeout("SealComplete"));
-            }
-            let remaining = seal_read_deadline - now;
-            let recv_timeout = LIVENESS_TIMEOUT.min(remaining).max(MIN_READ_TIMEOUT);
-            arm_recv_timeout(&o_stream, recv_timeout)?;
-            match o_acc.poll_read(&mut o_stream) {
-                Ok(Some((_, Message::SealProgress { .. }))) => continue,
-                Ok(Some((_, Message::Heartbeat { .. }))) => continue,
-                Ok(Some((_, Message::SealComplete { handoff_id: id, .. }))) if id == handoff_id => {
-                    break Ok(());
-                }
-                Ok(Some((
-                    _,
-                    Message::SealFailed {
-                        handoff_id: id,
-                        error,
-                        ..
-                    },
-                ))) if id == handoff_id => break Err(error),
-                Ok(Some((_, other))) => {
-                    let _ = o_stream.set_read_timeout(None);
-                    return Err(Error::UnexpectedMessage(short_name(&other)));
-                }
-                // Timed out mid-frame: O is demonstrably alive (it is
-                // writing), so this is not the peer-dead condition. Keep
-                // reading — the wall-clock check at the top of the loop still
-                // bounds the phase.
-                Ok(None) if o_acc.has_partial() => continue,
-                Ok(None) => {
-                    // No bytes at all for `recv_timeout` — peer has gone
-                    // silent for longer than LIVENESS_TIMEOUT (or we're at
-                    // the overall wall-clock cap; the next loop iteration
-                    // detects that explicitly). Treat as peer-dead and
-                    // abort.
-                    let _ = o_stream.set_read_timeout(None);
-                    send_best_effort_abort(
-                        &mut n_stream,
-                        chosen_n,
-                        handoff_id,
-                        "incumbent unresponsive during seal".into(),
-                    );
-                    child_guard.kill_and_reap();
-                    self.journal_clear();
-                    return Err(Error::Timeout("SealComplete"));
-                }
-                Err(e) => {
-                    let _ = o_stream.set_read_timeout(None);
-                    return Err(e);
-                }
-            }
-        };
-        let _ = o_stream.set_read_timeout(None);
-
-        if let Err(error) = seal_outcome {
-            // O retains its writer state. Abort N and report failure.
-            tracing::warn!(
-                target: events::ABORT,
-                %handoff_id, error = %error, "seal failed; aborting handoff"
-            );
-            send_best_effort_abort(
-                &mut n_stream,
-                chosen_n,
-                handoff_id,
-                format!("seal failed: {error}"),
-            );
-            child_guard.kill_and_reap();
-            self.journal_clear();
-            return Ok(HandoffOutcome {
-                handoff_id,
-                committed: false,
-                abort_reason: Some(format!("seal failed: {error}")),
-                child: None,
-            });
-        }
-        tracing::info!(
-            target: events::SEAL_COMPLETE,
-            %handoff_id,
-            seal_seconds = seal_at.elapsed().as_secs_f64(),
-            "seal complete; flock released by O"
-        );
-        crash_here!(points::S_AFTER_SEAL_COMPLETE_RECV);
-        self.journal_set(handoff_id, Phase::Sealing, successor_pid, started_unix_ms)?;
-
-        // 7. Begin → Ready (deadline-bounded).
-        //
-        // The Begin write and the Ready read are funneled through one
-        // `Result<Message>` so a failure at either step lands in the same
-        // abort/resume flow below — sending `ResumeAfterAbort` to O is the
-        // correct response in both cases (N is unreachable; O has sealed
-        // and must be told to keep serving).
-        let begin_at = Instant::now();
-        let ready_result = match write_frame(&n_stream, chosen_n, &Message::Begin { handoff_id }) {
-            Ok(()) => {
-                crash_here!(points::S_AFTER_BEGIN_SENT);
-                self.journal_set(
-                    handoff_id,
-                    Phase::AwaitingReady,
-                    successor_pid,
-                    started_unix_ms,
-                )?;
-                // N has no internal deadline for `announce_and_bind`,
-                // so `Ready` can be in flight at the moment
-                // `total_deadline_at` elapses — give the read
-                // `WIRE_SLACK` past that cap for the same reason the
-                // drain and seal reads do.
-                let ready_timeout = remaining_until(total_deadline_at) + WIRE_SLACK;
-                read_until(&mut n_stream, &mut n_acc, ready_timeout, "Ready", |m| {
-                    matches!(m, Message::Ready { .. })
-                })
-            }
-            Err(e) => Err(e),
-        };
-
-        // The `Ready` match arm pulls the handoff_id apart so a mismatched id
-        // produces a precise error rather than the misleading
-        // "expected Ready, got Ready" string the generic `other` arm would
-        // emit when `short_name` was called on a `Message::Ready` with the
-        // wrong id.
-        let ready_result = match ready_result {
-            Ok(Message::Ready { handoff_id: id, .. }) if id != handoff_id => Err(Error::Protocol(
-                format!("Ready carries wrong handoff_id: got {id}, expected {handoff_id}"),
-            )),
-            other => other,
-        };
-
-        match ready_result {
-            Ok(Message::Ready {
-                handoff_id: id,
-                listening_on,
-                healthz_ok,
-                advertised_revision_per_shard,
-            }) if id == handoff_id => {
-                tracing::info!(
-                    target: events::READY,
-                    %handoff_id,
-                    healthz_ok,
-                    listeners = ?listening_on,
-                    advertised_revisions = ?advertised_revision_per_shard,
-                    begin_to_ready_seconds = begin_at.elapsed().as_secs_f64(),
-                    "successor ready"
-                );
-                crash_here!(points::S_AFTER_READY_RECV);
-                // N has acknowledged readiness — N has acquired the flock
-                // and (when using `announce_and_bind`) bound the control
-                // socket, so N is the authoritative new incumbent from
-                // this point on regardless of what happens with O.
-                //
-                // Disarm the guard *before* the Commit write so a dead-O
-                // write failure does not propagate via `?` and let the
-                // guard's Drop kill the legitimate new incumbent. Any
-                // I/O after this point is best-effort cleanup of O.
-                let child = child_guard.disarm();
-
-                // 8. Commit O.
-                tracing::info!(
-                    target: events::COMMIT,
-                    %handoff_id,
-                    total_seconds = started_instant.elapsed().as_secs_f64(),
-                    "commit"
-                );
-                if let Err(e) = write_frame(&o_stream, chosen_o, &Message::Commit { handoff_id }) {
-                    tracing::warn!(
-                        %handoff_id, error = %e,
-                        "failed to send Commit to incumbent; O may have crashed — \
-                         N is the new incumbent regardless, handoff is committed"
-                    );
-                }
-                crash_here!(points::S_AFTER_COMMIT_SENT);
-                // Journal updates are best-effort here: the handoff is
-                // committed and N is serving. A failure to journal
-                // `Committed` means the next supervisor sees `AwaitingReady`
-                // and runs its standard recovery — also fine.
-                if let Err(e) =
-                    self.journal_set(handoff_id, Phase::Committed, successor_pid, started_unix_ms)
-                {
-                    tracing::warn!(%handoff_id, error = %e, "journal Committed failed");
-                }
-                self.journal_clear();
-                crash_here!(points::S_AFTER_JOURNAL_CLEAR);
-                Ok(HandoffOutcome {
-                    handoff_id,
-                    committed: true,
-                    abort_reason: None,
-                    child: Some(child),
-                })
-            }
-            other => {
-                let reason = match &other {
-                    Ok(m) => format!("expected Ready, got {}", short_name(m)),
-                    Err(Error::Timeout(s)) => format!("ready phase timed out waiting for {s}"),
-                    Err(e) => format!("ready read failed: {e}"),
-                };
-                tracing::warn!(
-                    target: events::ABORT,
-                    %handoff_id, reason, "aborting handoff before commit"
-                );
-                // Abort N, resume O.
-                send_best_effort_abort(&mut n_stream, chosen_n, handoff_id, reason.clone());
-                child_guard.kill_and_reap();
-                write_frame(
-                    &o_stream,
-                    chosen_o,
-                    &Message::ResumeAfterAbort { handoff_id },
-                )?;
-                tracing::info!(
-                    target: events::RESUME,
-                    %handoff_id, "sent ResumeAfterAbort to O"
-                );
-                self.journal_set(
-                    handoff_id,
-                    Phase::ResumingAfterAbort,
-                    successor_pid,
-                    started_unix_ms,
-                )?;
-                self.journal_clear();
-                Ok(HandoffOutcome {
-                    handoff_id,
-                    committed: false,
-                    abort_reason: Some(reason),
-                    child: None,
-                })
-            }
-        }
+        run.drive()
     }
 
     /// Read any persisted in-flight handoff state and clear it. Call once
@@ -617,20 +276,71 @@ impl Supervisor {
     /// clear the journal. Returns the persisted state (for logging) or `None`
     /// if no journal exists.
     pub fn resume_from_journal(&self) -> Result<Option<StateJournal>> {
-        let Some(path) = self.journal_path.as_deref() else {
-            return Ok(None);
-        };
-        let Some(journal) = StateJournal::read(path)? else {
-            return Ok(None);
-        };
-        tracing::warn!(
-            handoff_id = %journal.handoff_id,
-            phase = ?journal.phase,
-            "found prior handoff state on disk; verifying incumbent then clearing"
-        );
+        let (mut wait, actions) = sk::resume::start();
+        let mut pending: VecDeque<sk::resume::Action> = actions.into();
+        let mut journal: Option<StateJournal> = None;
+        let mut last_err: Option<Error> = None;
+        loop {
+            let action = pending
+                .pop_front()
+                .expect("BUG: resume kernel batch ended without a result-yielding action");
+            let event = match action {
+                sk::resume::Action::ReadJournal => match self.journal_path.as_deref() {
+                    None => sk::resume::Event::Journal(None),
+                    Some(path) => match StateJournal::read(path) {
+                        Ok(Some(j)) => {
+                            let key = (j.handoff_id, j.phase);
+                            journal = Some(j);
+                            sk::resume::Event::Journal(Some(key))
+                        }
+                        Ok(None) => sk::resume::Event::Journal(None),
+                        Err(e) => {
+                            last_err = Some(e);
+                            sk::resume::Event::JournalReadFailed
+                        }
+                    },
+                },
+                sk::resume::Action::ProbeIncumbent => {
+                    if let Some(j) = journal.as_ref() {
+                        tracing::warn!(
+                            handoff_id = %j.handoff_id,
+                            phase = ?j.phase,
+                            "found prior handoff state on disk; verifying incumbent then clearing"
+                        );
+                    }
+                    self.probe_incumbent();
+                    sk::resume::Event::ProbeDone
+                }
+                sk::resume::Action::DeleteJournal => {
+                    let path = self
+                        .journal_path
+                        .as_deref()
+                        .expect("BUG: a journal was read without a journal path");
+                    match StateJournal::delete(path) {
+                        Ok(()) => sk::resume::Event::DeleteOk,
+                        Err(e) => {
+                            last_err = Some(e);
+                            sk::resume::Event::DeleteFailed
+                        }
+                    }
+                }
+                sk::resume::Action::ReturnJournal => return Ok(journal),
+                sk::resume::Action::ReturnNone => return Ok(None),
+                sk::resume::Action::ReturnErr => {
+                    return Err(last_err
+                        .take()
+                        .expect("BUG: resume kernel returned Err without an error"));
+                }
+            };
+            let (next, actions) = sk::resume::step(wait, event);
+            wait = next;
+            pending = actions.into();
+        }
+    }
 
-        // Best-effort liveness probe of the incumbent. The incumbent runs its
-        // own EOF-disconnect recovery, so this just confirms we can reach it.
+    /// Best-effort liveness probe of the incumbent. The incumbent runs its own
+    /// EOF-disconnect recovery, so this just confirms we can reach it.
+    fn probe_incumbent(&self) {
         match UnixStream::connect(&self.socket_path) {
             Ok(mut stream) => {
                 // Drain the incumbent's Hello frame so the new session is
@@ -652,9 +362,6 @@ impl Supervisor {
                 tracing::warn!(error = %e, "incumbent unreachable during journal resume");
             }
         }
-
-        StateJournal::delete(path)?;
-        Ok(Some(journal))
     }
 
     /// Run the Hello/HelloAck exchange where we are the supervisor: receive
@@ -771,25 +478,370 @@ impl Supervisor {
     }
 }
 
-/// Best-effort send of an `Abort` to the successor on a path where we have
-/// already decided to tear N down (kill+reap follows). Logs at WARN if the
-/// write fails — N may have died or its socket may already be closed, which
-/// is expected on these paths, but a silent discard would hide cases where
-/// the supervisor's view diverges from the child's.
-fn send_best_effort_abort(
-    stream: &mut UnixStream,
-    version: ProtoVersion,
+/// One established control connection.
+struct Link {
+    stream: UnixStream,
+    acc: FrameAccumulator,
+    chosen: ProtoVersion,
+}
+
+/// The shell of one `perform_handoff`: everything the kernel does not decide.
+struct Run<'a> {
+    sup: &'a Supervisor,
+    spec: SpawnSpec,
     handoff_id: HandoffId,
-    reason: String,
-) {
-    let reason_for_log = reason.clone();
-    if let Err(e) = write_frame(stream, version, &Message::Abort { handoff_id, reason }) {
-        tracing::warn!(
-            %handoff_id,
-            reason = %reason_for_log,
-            error = %e,
-            "best-effort Abort to successor failed; child will still be killed and reaped"
+    started_instant: Instant,
+    started_unix_ms: u64,
+    total_deadline_at: Instant,
+    o: Option<Link>,
+    n: Option<Link>,
+    /// N, until the kernel kills or disarms it. Its `Drop` only matters on a
+    /// panic: every normal path ends in `KillChild` or `DisarmChild`.
+    guard: Option<ChildGuard>,
+    /// N after `DisarmChild`.
+    child: Option<Child>,
+    successor_pid: u32,
+    /// The peer and absolute deadline of the read in progress.
+    reading: sk::Peer,
+    read_deadline: Instant,
+    /// The read in progress is the seal wait (its timeout reports which bound fired).
+    seal_wait: bool,
+    /// The error behind the last `StepFailed` / `SendFailed` / `JournalFailed`
+    /// / `ReadFailed`, returned by `Failure::Io`.
+    last_err: Option<Error>,
+}
+
+impl Run<'_> {
+    fn link(&mut self, peer: sk::Peer) -> &mut Link {
+        match peer {
+            sk::Peer::O => self.o.as_mut(),
+            sk::Peer::N => self.n.as_mut(),
+        }
+        .expect("BUG: kernel addressed a peer that has no connection")
+    }
+
+    fn step_failed(&mut self, e: Error) -> Option<sk::Event> {
+        self.last_err = Some(e);
+        Some(sk::Event::StepFailed)
+    }
+
+    fn connect_o(&mut self) -> Result<Link> {
+        let mut stream = UnixStream::connect(&self.sup.socket_path)?;
+        sock::configure_control_stream(&stream, sock::CONTROL_WRITE_TIMEOUT)?;
+        // One accumulator per stream, held for the whole handoff: it carries
+        // partial frames across the per-phase receive timeouts that are armed
+        // and disarmed below, so a reply split by a timeout boundary resumes
+        // instead of desynchronizing the stream.
+        let mut acc = FrameAccumulator::new();
+        let chosen = self.sup.exchange_hello_as_supervisor(
+            &mut stream,
+            &mut acc,
+            self.handoff_id,
+            Side::Incumbent,
+            None,
+        )?;
+        Ok(Link {
+            stream,
+            acc,
+            chosen,
+        })
+    }
+
+    /// Socketpair for N's control channel, then spawn N. We keep `s_end`;
+    /// `n_end` becomes the child's `HANDOFF_SOCK_FD`.
+    fn spawn_n(&mut self) -> Result<()> {
+        let (s_end, n_end) = make_socketpair()?;
+        let child = self.sup.spawn_successor(&self.spec, n_end.as_raw_fd())?;
+        let guard = ChildGuard::new(child);
+        self.successor_pid = guard.id();
+        self.guard = Some(guard);
+        // Drop our parent-side copy of n_end now that the child has its own
+        // duplicate. The kernel keeps the socket alive via the child's FD.
+        drop(n_end);
+        self.n = Some(Link {
+            stream: s_end,
+            acc: FrameAccumulator::new(),
+            chosen: PROTO_MAX,
+        });
+        Ok(())
+    }
+
+    /// Hello/HelloAck with N. Verify the child's announced PID matches the
+    /// one we spawned.
+    fn hello_n(&mut self) -> Result<()> {
+        let pid = self.successor_pid;
+        let id = self.handoff_id;
+        let link = self.n.as_mut().expect("BUG: HelloN before SpawnN");
+        sock::configure_control_stream(&link.stream, sock::CONTROL_WRITE_TIMEOUT)?;
+        link.chosen = self.sup.exchange_hello_as_supervisor(
+            &mut link.stream,
+            &mut link.acc,
+            id,
+            Side::Successor,
+            Some(pid),
+        )?;
+        Ok(())
+    }
+
+    fn journal(&self, phase: Phase) -> Result<()> {
+        self.sup.journal_set(
+            self.handoff_id,
+            phase,
+            self.successor_pid,
+            self.started_unix_ms,
+        )
+    }
+
+    fn send(&mut self, peer: sk::Peer, msg: &Message) -> Result<()> {
+        let link = self.link(peer);
+        write_frame(&link.stream, link.chosen, msg)
+    }
+
+    /// The `PrepareHandoff` budget is what remains, not the raw configured
+    /// duration: the hello exchange and successor spawn have already burned
+    /// wall-clock time off the overall deadline, and we want O's view of the
+    /// deadline to track ours. Floored at `MIN_READ_TIMEOUT` so O still has a
+    /// usable budget if we cut it very close.
+    fn prepare_message(&self) -> Message {
+        let deadline_ms = remaining_until(self.total_deadline_at).as_millis() as u64;
+        let drain_grace_ms = self.spec.drain_grace.as_millis() as u64;
+        tracing::info!(
+            target: events::PREPARE,
+            handoff_id = %self.handoff_id,
+            successor_pid = self.successor_pid,
+            drain_grace_ms,
+            deadline_ms,
+            "prepare handoff"
         );
+        Message::PrepareHandoff {
+            handoff_id: self.handoff_id,
+            successor_pid: self.successor_pid,
+            deadline_ms,
+            drain_grace_ms,
+        }
+    }
+
+    /// The wall-clock deadline of the phase that waits for `awaiting`.
+    ///
+    /// `drain_grace` is the budget we hand O for the entire drain phase: O may
+    /// consume up to that long inside `Drainable::drain` before producing a
+    /// `Drained` frame. Our read deadline must therefore exceed `drain_grace`
+    /// by `WIRE_SLACK` — O's clock for the grace starts when it deserializes
+    /// `PrepareHandoff` (T_s + δ_net), and the `Drained` it sends after
+    /// running to that limit still has to traverse δ_net + δ_serialize on the
+    /// way back. `SealComplete` and `Ready` are bounded by the overall
+    /// deadline plus the same slack: `seal()` and N's init run without an
+    /// internal deadline, so their replies can land arbitrarily close to the
+    /// cap. Per-recv liveness handles peer-dead detection; the slack is
+    /// specifically about not aborting a reply that's already on the wire.
+    fn start_read(&mut self, peer: sk::Peer, awaiting: sk::Awaiting) {
+        self.reading = peer;
+        self.seal_wait = awaiting == sk::Awaiting::SealComplete;
+        self.read_deadline = match awaiting {
+            sk::Awaiting::Drained => {
+                Instant::now() + (self.spec.drain_grace + WIRE_SLACK).max(MIN_READ_TIMEOUT)
+            }
+            sk::Awaiting::SealComplete => self.total_deadline_at + WIRE_SLACK,
+            sk::Awaiting::Ready => {
+                Instant::now()
+                    + (remaining_until(self.total_deadline_at) + WIRE_SLACK).max(MIN_READ_TIMEOUT)
+            }
+        };
+    }
+
+    /// Read one frame under the phase deadline. Two-tier timeout: per-recv
+    /// capped at `LIVENESS_TIMEOUT` (any frame resets it), wall-clock capped
+    /// by `read_deadline`.
+    fn read_one(&mut self) -> sk::Event {
+        let peer = self.reading;
+        let deadline = self.read_deadline;
+        let link = self.link(peer);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = link.stream.set_read_timeout(None);
+                return sk::Event::Timeout { wall_clock: true };
+            }
+            let recv_timeout = LIVENESS_TIMEOUT.min(deadline - now).max(MIN_READ_TIMEOUT);
+            if let Err(e) = arm_recv_timeout(&link.stream, recv_timeout) {
+                let _ = link.stream.set_read_timeout(None);
+                let text = e.to_string();
+                self.last_err = Some(e);
+                return sk::Event::ReadFailed(text);
+            }
+            match link.acc.poll_read(&mut link.stream) {
+                Ok(Some((_, msg))) => {
+                    let _ = link.stream.set_read_timeout(None);
+                    return sk::Event::Recv(msg);
+                }
+                // Mid-frame at the timeout: the peer is writing, so the
+                // liveness clock has no business firing. The wall-clock
+                // deadline above still bounds the wait.
+                Ok(None) if link.acc.has_partial() => continue,
+                Ok(None) => {
+                    let _ = link.stream.set_read_timeout(None);
+                    return sk::Event::Timeout { wall_clock: false };
+                }
+                Err(e) => {
+                    let _ = link.stream.set_read_timeout(None);
+                    let text = e.to_string();
+                    self.last_err = Some(e);
+                    return sk::Event::ReadFailed(text);
+                }
+            }
+        }
+    }
+
+    fn drive(&mut self) -> Result<HandoffOutcome> {
+        let (mut state, actions) = sk::start(self.handoff_id);
+        let mut pending: VecDeque<sk::Action> = actions.into();
+        loop {
+            let action = pending
+                .pop_front()
+                .expect("BUG: supervisor kernel batch ended without a result-yielding action");
+            let event: Option<sk::Event> = match action {
+                sk::Action::ConnectO => match self.connect_o() {
+                    Ok(link) => {
+                        self.o = Some(link);
+                        Some(sk::Event::Done)
+                    }
+                    Err(e) => self.step_failed(e),
+                },
+                sk::Action::SpawnN => match self.spawn_n() {
+                    Ok(()) => Some(sk::Event::Spawned),
+                    Err(e) => self.step_failed(e),
+                },
+                sk::Action::HelloN => match self.hello_n() {
+                    Ok(()) => Some(sk::Event::Done),
+                    Err(e) => self.step_failed(e),
+                },
+                sk::Action::Journal(phase) => match self.journal(phase) {
+                    Ok(()) => None,
+                    Err(e) => {
+                        self.last_err = Some(e);
+                        Some(sk::Event::JournalFailed)
+                    }
+                },
+                sk::Action::JournalBestEffort(phase) => {
+                    if let Err(e) = self.journal(phase) {
+                        tracing::warn!(
+                            handoff_id = %self.handoff_id, error = %e, ?phase,
+                            "journal write failed after the decision was made"
+                        );
+                    }
+                    None
+                }
+                sk::Action::JournalClear => {
+                    self.sup.journal_clear();
+                    None
+                }
+                sk::Action::SendPrepare => {
+                    let msg = self.prepare_message();
+                    self.send_event(sk::Peer::O, &msg)
+                }
+                sk::Action::Send(peer, msg) => {
+                    match &msg {
+                        Message::SealRequest { .. } => {
+                            tracing::info!(target: events::SEAL, handoff_id = %self.handoff_id, "seal request");
+                        }
+                        Message::ResumeAfterAbort { .. } => {
+                            tracing::info!(target: events::RESUME, handoff_id = %self.handoff_id, "sending ResumeAfterAbort to O");
+                        }
+                        _ => {}
+                    }
+                    self.send_event(peer, &msg)
+                }
+                sk::Action::SendBestEffort(peer, msg) => {
+                    if let Message::Commit { .. } = msg {
+                        tracing::info!(
+                            target: events::COMMIT,
+                            handoff_id = %self.handoff_id,
+                            total_seconds = self.started_instant.elapsed().as_secs_f64(),
+                            "commit"
+                        );
+                    }
+                    if let Err(e) = self.send(peer, &msg) {
+                        tracing::warn!(
+                            handoff_id = %self.handoff_id,
+                            message = short_name(&msg),
+                            ?peer,
+                            error = %e,
+                            "best-effort send failed; the decision stands"
+                        );
+                    }
+                    None
+                }
+                sk::Action::Read { peer, awaiting } => {
+                    self.start_read(peer, awaiting);
+                    Some(self.read_one())
+                }
+                sk::Action::ReadMore => Some(self.read_one()),
+                sk::Action::KillChild => {
+                    if let Some(guard) = self.guard.take() {
+                        guard.kill_and_reap();
+                    }
+                    None
+                }
+                sk::Action::DisarmChild => {
+                    // Disarmed *before* the Commit write so a dead-O write
+                    // failure cannot get the legitimate new incumbent killed.
+                    let guard = self.guard.take().expect("BUG: DisarmChild without a child");
+                    self.child = Some(guard.disarm());
+                    None
+                }
+                sk::Action::Crash(point) => {
+                    crash_here!(point);
+                    None
+                }
+                sk::Action::Return(done) => {
+                    debug_assert!(self.guard.is_none(), "kernel returned with N still armed");
+                    return match done {
+                        sk::Done::Committed => Ok(HandoffOutcome {
+                            handoff_id: self.handoff_id,
+                            committed: true,
+                            abort_reason: None,
+                            child: self.child.take(),
+                        }),
+                        sk::Done::Aborted(reason) => {
+                            tracing::warn!(
+                                target: events::ABORT,
+                                handoff_id = %self.handoff_id, reason, "handoff aborted"
+                            );
+                            Ok(HandoffOutcome {
+                                handoff_id: self.handoff_id,
+                                committed: false,
+                                abort_reason: Some(reason),
+                                child: None,
+                            })
+                        }
+                        sk::Done::Err(f) => Err(match f {
+                            sk::Failure::Io => self
+                                .last_err
+                                .take()
+                                .expect("BUG: Failure::Io without an error"),
+                            sk::Failure::Unexpected(name) => Error::UnexpectedMessage(name),
+                            sk::Failure::Timeout(what) => Error::Timeout(what),
+                        }),
+                    };
+                }
+            };
+            if let Some(event) = event {
+                let (next, actions) = sk::step(state, event);
+                state = next;
+                pending = actions.into();
+            }
+        }
+    }
+
+    fn send_event(&mut self, peer: sk::Peer, msg: &Message) -> Option<sk::Event> {
+        match self.send(peer, msg) {
+            Ok(()) => None,
+            Err(e) => {
+                let text = e.to_string();
+                self.last_err = Some(e);
+                Some(sk::Event::SendFailed(text))
+            }
+        }
     }
 }
 
@@ -833,76 +885,6 @@ fn make_socketpair() -> Result<(UnixStream, UnixStream)> {
         UnixStream::from_raw_fd(b.into_raw_fd())
     };
     Ok((s_a, s_b))
-}
-
-/// Read messages from `stream` until `pred` matches, ignoring incoming
-/// `Heartbeat` and `SealProgress` frames (both are pure liveness/progress
-/// signals — never the message a caller is blocking on). Two timeouts
-/// apply:
-///
-/// - **Liveness** (per-recv): each socket read waits at most
-///   [`LIVENESS_TIMEOUT`]. Any incoming frame — including a `Heartbeat`
-///   — resets this clock. A peer that emits heartbeats every 2s while
-///   blocked in a long-running `Drainable::drain` or `Drainable::seal`
-///   is therefore *not* declared dead, no matter how long the hook
-///   takes.
-/// - **Wall-clock** (overall budget): regardless of heartbeats, the
-///   call returns `Error::Timeout(awaiting)` once the `timeout` budget
-///   has elapsed. This bounds catastrophic cases — consumer hook alive
-///   but not making progress — from running forever.
-///
-/// `awaiting` names the message the caller is blocking on; it surfaces
-/// in the timeout error so an operator's log identifies which protocol
-/// step expired (e.g. `Timeout("Drained")` vs `Timeout("Ready")`).
-fn read_until<F>(
-    stream: &mut UnixStream,
-    acc: &mut FrameAccumulator,
-    timeout: Duration,
-    awaiting: &'static str,
-    pred: F,
-) -> Result<Message>
-where
-    F: Fn(&Message) -> bool,
-{
-    let deadline = Instant::now() + timeout.max(MIN_READ_TIMEOUT);
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            let _ = stream.set_read_timeout(None);
-            return Err(Error::Timeout(awaiting));
-        }
-        let remaining = deadline - now;
-        // Per-recv timeout: bounded above by LIVENESS_TIMEOUT (peer-dead
-        // detection), below by what's left of the overall budget. Each
-        // successful frame — heartbeat or otherwise — resets this on
-        // the next iteration.
-        let recv_timeout = LIVENESS_TIMEOUT.min(remaining).max(MIN_READ_TIMEOUT);
-        arm_recv_timeout(stream, recv_timeout)?;
-        match acc.poll_read(stream) {
-            Ok(Some((_, Message::Heartbeat { .. }))) => continue,
-            Ok(Some((_, Message::SealProgress { .. }))) => continue,
-            Ok(Some((_, msg))) if pred(&msg) => {
-                let _ = stream.set_read_timeout(None);
-                return Ok(msg);
-            }
-            Ok(Some((_, other))) => {
-                let _ = stream.set_read_timeout(None);
-                return Err(Error::UnexpectedMessage(short_name(&other)));
-            }
-            // Mid-frame at the timeout: the peer is writing, so the liveness
-            // clock has no business firing. The wall-clock deadline above
-            // still bounds the wait.
-            Ok(None) if acc.has_partial() => continue,
-            Ok(None) => {
-                let _ = stream.set_read_timeout(None);
-                return Err(Error::Timeout(awaiting));
-            }
-            Err(e) => {
-                let _ = stream.set_read_timeout(None);
-                return Err(e);
-            }
-        }
-    }
 }
 
 /// Arm the per-recv read timeout on `stream`, tolerating the macOS/BSD quirk
