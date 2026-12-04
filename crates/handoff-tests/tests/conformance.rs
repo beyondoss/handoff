@@ -161,8 +161,14 @@ fn no_scenario_is_exempt_from_the_model() {
         skipping,
         // 0.1.x binaries do not trace (`mixed_version`); a hundred handoffs
         // exceed the model's bound (`stress`); `conformance` reads the trace
-        // itself.
-        ["conformance.rs", "mixed_version.rs", "stress.rs"],
+        // itself; `hung_successor` restarts the incumbent after it died, a
+        // second cold start the checker's world has no slot for.
+        [
+            "conformance.rs",
+            "hung_successor.rs",
+            "mixed_version.rs",
+            "stress.rs"
+        ],
         "the scenarios that skip the trace check changed"
     );
 }

@@ -100,6 +100,9 @@ pub enum Wait {
     RecoverKill,
     RecoverRebind,
     RecoverResume,
+    /// A cold start tried the flock: waiting for `AcquireOk`, `ColdHeld` or
+    /// `AcquireErr`.
+    ColdTry,
     /// `serve` has returned.
     Exited,
 }
@@ -114,6 +117,10 @@ pub struct State {
     /// The successor that did not take over in time has been killed in this
     /// recovery; a second timeout is terminal.
     pub killed: bool,
+    /// This is a cold start waiting for the flock, not an incumbent that lost
+    /// it: when the flock is taken the shell returns it to its caller (which
+    /// binds and serves) instead of republishing a socket and resuming.
+    pub cold: bool,
 }
 
 impl State {
@@ -124,7 +131,23 @@ impl State {
             session: Session::default(),
             wait: Wait::Idle,
             killed: false,
+            cold: false,
         }
+    }
+
+    /// A process that has just started and has not tried the flock yet. Its
+    /// first action is [`Action::ColdTry`].
+    pub fn cold_start() -> (Self, Vec<Action>) {
+        (
+            Self {
+                lock: false,
+                session: Session::default(),
+                wait: Wait::ColdTry,
+                killed: false,
+                cold: true,
+            },
+            vec![Action::ColdTry],
+        )
     }
 }
 
@@ -171,6 +194,15 @@ pub enum Event {
     /// `KillSuccessor`: the successor could not be killed (its identity could
     /// not be established, or the kill failed).
     KillFailed,
+    /// `ColdTry`: the flock is held by another process. `named`: the journal
+    /// names that process as the successor of an in-progress handoff, and its
+    /// pid and start id are the holder's (so it is that process, not a later
+    /// one that reused the pid). `listener`: a live process listens on the
+    /// control socket.
+    ColdHeld {
+        named: bool,
+        listener: bool,
+    },
     /// The control socket was republished.
     RebindOk,
     /// Republishing it failed; carries the error's display text.
@@ -196,6 +228,13 @@ pub enum ExitKind {
     /// and could not be killed. Nothing serves and O cannot fix that, so it
     /// ends rather than wait for ever.
     SuccessorStuck,
+    /// A cold start took the flock (at once, or after it killed a hung
+    /// successor): the caller binds the control socket and serves.
+    ColdStarted,
+    /// A cold start found the flock held by a process that is not a hung
+    /// successor (a live incumbent, or one it cannot identify): refused, as
+    /// before.
+    HolderLive,
 }
 
 #[cfg_attr(feature = "trace", derive(serde::Serialize, serde::Deserialize))]
@@ -234,6 +273,10 @@ pub enum Action {
     /// in the meantime. Result-yielding: `TakenOver` (it has: leave it),
     /// `SuccessorKilled` or `KillFailed`.
     KillSuccessor,
+    /// A cold start's first try at the flock. Result-yielding: `AcquireOk`,
+    /// `ColdHeld` (held; the shell reports what it can establish about the
+    /// holder) or `AcquireErr`.
+    ColdTry,
     /// Bind a fresh control socket at the configured path, replacing whatever
     /// is there, and serve on it from now on. Result-yielding: `RebindOk` or
     /// `RebindErr`. O does this after a post-seal resume: a successor that
@@ -522,9 +565,46 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         (Wait::CleanupResume(o), Event::ResumeOk) => close(&mut s, &mut a, o),
         (Wait::CleanupResume(_), Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
+        (Wait::ColdTry, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::Exit(ExitKind::ColdStarted));
+            s.wait = Wait::Exited;
+        }
+        (Wait::ColdTry, Event::AcquireErr) => {
+            a.push(Action::Exit(ExitKind::LockLost));
+            s.wait = Wait::Exited;
+        }
+        // The holder is the successor of a handoff that was in progress and
+        // nobody listens on the control socket: it is hung, or still
+        // initializing. Wait as the incumbent's recovery does (it takes the
+        // flock if it frees, stands down if the successor binds, kills at the
+        // bound).
+        (
+            Wait::ColdTry,
+            Event::ColdHeld {
+                named: true,
+                listener: false,
+            },
+        ) => {
+            a.push(Action::AcquireLock { retry: true });
+            s.wait = Wait::RecoverAcquire;
+        }
+        // Anything else holds the flock for its own reasons: refuse.
+        (Wait::ColdTry, Event::ColdHeld { .. }) => {
+            a.push(Action::Exit(ExitKind::HolderLive));
+            s.wait = Wait::Exited;
+        }
+
         // The flock is free but a live process owns the control socket: it is
         // the incumbent, between handoffs (it released the flock to seal). It
         // is not O's to take.
+        // A cold start has nothing to republish or resume: it owns the flock
+        // and its caller binds.
+        (Wait::RecoverAcquire, Event::AcquireOk) if s.cold => {
+            s.lock = true;
+            a.push(Action::Exit(ExitKind::ColdStarted));
+            s.wait = Wait::Exited;
+        }
         (Wait::RecoverAcquire, Event::AcquireOk) => {
             s.lock = true;
             a.push(Action::Rebind);

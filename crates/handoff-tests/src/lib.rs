@@ -412,6 +412,7 @@ impl PrimitiveBuilder<'_> {
         cmd.env("HANDOFF_DATA_DIR", &self.fixture.data_dir)
             .env("HANDOFF_CONTROL_SOCKET", &self.fixture.control_socket)
             .env("HANDOFF_MARKER_DIR", &self.fixture.markers)
+            .env("HANDOFF_JOURNAL", &self.fixture.journal)
             .env("HANDOFF_CRASH_AT", self.crash_at.unwrap_or(""))
             .env("HANDOFF_TRACE_DIR", &self.fixture.trace_dir)
             .env("HANDOFF_CRASH_ROLE", "primitive")

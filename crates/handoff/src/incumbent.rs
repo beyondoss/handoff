@@ -32,6 +32,7 @@ use crate::protocol::{
     short_name,
 };
 use crate::sock;
+use crate::state::{Phase, StateJournal};
 use crate::util::now_unix_ms;
 
 /// How often the recovery wait polls for the data-dir flock (and for a
@@ -86,18 +87,30 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 pub struct Incumbent {
     listener: UnixListener,
     lock: Option<DataDirLock>,
-    data_dir: PathBuf,
     build_id: Vec<u8>,
+    takeover: Takeover,
+}
+
+/// What the wait for the flock needs, shared by an incumbent that lost it
+/// (after losing S while sealed, or after a `Commit`) and a cold start that
+/// found a hung successor holding it.
+struct Takeover {
+    data_dir: PathBuf,
     /// Where the control socket is published, and which file is ours. A
     /// successor that takes over replaces the file, so a different identity at
     /// the path means someone else is the incumbent.
     socket_path: PathBuf,
     socket_id: Option<FileId>,
-    /// What O knows of the handoff in flight, from `PrepareHandoff`: the
-    /// bound on a successor's init and the successor's identity.
+    /// What is known of the handoff in flight: from `PrepareHandoff` (O), or
+    /// from the journal (a cold start). The bound on a successor's init and
+    /// the successor's identity.
     handoff: Option<HandoffClock>,
     /// The successor was killed in this recovery.
     killed: bool,
+    /// A cold start: it owns no control socket, so any live listener on the
+    /// path is someone else's (the kernel's `ColdHeld` established that
+    /// nobody listened when it began).
+    cold: bool,
 }
 
 /// The clock and the successor of the handoff `PrepareHandoff` announced.
@@ -232,12 +245,15 @@ fn bind_replacing_untraced(socket_path: &Path, lock: DataDirLock) -> Result<Incu
     Ok(Incumbent {
         listener,
         lock: Some(lock),
-        data_dir,
         build_id: Vec::new(),
-        socket_path: socket_path.to_path_buf(),
-        socket_id: file_id(socket_path),
-        handoff: None,
-        killed: false,
+        takeover: Takeover {
+            data_dir,
+            socket_path: socket_path.to_path_buf(),
+            socket_id: file_id(socket_path),
+            handoff: None,
+            killed: false,
+            cold: false,
+        },
     })
 }
 
@@ -280,50 +296,54 @@ fn classify_accept_error(e: &std::io::Error) -> AcceptFailure {
     }
 }
 
-impl Incumbent {
-    /// Bind the control socket for **cold-start** use only.
-    ///
-    /// "Cold start" means this process has no prior incumbent to displace —
-    /// either the very first startup, or a recovery after a crash where the
-    /// prior process is already gone. The bind unlinks any stale file at
-    /// `socket_path`, which is safe in those scenarios.
-    ///
-    /// # Do not call from a successor before `Ready`
-    ///
-    /// A successor process must NOT call this before
-    /// [`Successor::announce_ready`] returns — doing so unlinks the prior
-    /// incumbent's still-valid path-binding and breaks the supervisor's
-    /// abort path. From a successor, prefer
-    /// [`Successor::announce_and_bind`], which orders `Ready` and bind in
-    /// one call.
-    pub fn bind_cold_start(socket_path: &Path, lock: DataDirLock) -> Result<Self> {
-        bind_replacing(socket_path, lock)
-    }
-
-    /// Successor-side bind, called by [`crate::BegunSuccessor::announce_and_bind`]
-    /// immediately after `Ready` has been sent. The supervisor has by then
-    /// read `Ready` and is committing `O`. Unlinking the prior incumbent's
-    /// path binding is safe: if the supervisor aborts instead, the prior
-    /// incumbent republishes its own control socket after it resumes.
-    ///
-    /// Shares its implementation with [`Self::bind_cold_start`]; the
-    /// separate entry point exists so callers see a name that reflects the
-    /// preconditions appropriate to their context.
-    pub(crate) fn bind_after_ready(socket_path: &Path, lock: DataDirLock) -> Result<Self> {
-        bind_replacing(socket_path, lock)
-    }
-
-    /// Set the implementation-defined build identifier announced in `Hello`.
-    /// Defaults to empty if unset.
-    pub fn with_build_id(mut self, build_id: Vec<u8>) -> Self {
-        self.build_id = build_id;
-        self
+impl Takeover {
+    /// What a cold start can establish about the process that holds the flock
+    /// (`ik::Event::ColdHeld`): is it the successor an in-progress handoff's
+    /// journal names, and does anyone listen on the control socket? When it is
+    /// named, the handoff's clock and the successor's identity are kept for the
+    /// wait and the kill, from the journal.
+    fn cold_holder(&mut self, holder_pid: i32, journal: Option<&Path>) -> ik::Event {
+        let listener = UnixStream::connect(&self.socket_path).is_ok();
+        let named = journal
+            .and_then(|p| StateJournal::read(p).ok().flatten())
+            .filter(|j| {
+                matches!(
+                    j.phase,
+                    Phase::Sealing | Phase::AwaitingReady | Phase::Committed
+                )
+            })
+            .and_then(|j| {
+                let pid = u32::try_from(holder_pid).ok().filter(|&p| p > 1)?;
+                let start = j.successor_start?;
+                let ours = process::START_ID_SUPPORTED
+                    && j.successor_pid == Some(pid)
+                    && process::start_id(pid) == Some(start);
+                ours.then(|| {
+                    let end_ms = j.started_at_unix_ms + j.deadline_ms.unwrap_or(0);
+                    let left = end_ms.saturating_sub(now_unix_ms());
+                    HandoffClock {
+                        deadline_at: Instant::now() + Duration::from_millis(left),
+                        successor: Some((pid, Some(start))),
+                    }
+                })
+            });
+        let named = match named {
+            Some(h) => {
+                self.handoff = Some(h);
+                true
+            }
+            None => false,
+        };
+        ik::Event::ColdHeld { named, listener }
     }
 
     /// Does the control socket path name a file other than the one this
     /// process created? A successor's bind replaces it, so yes means a
     /// successor has taken over. A path that cannot be read counts as ours.
     fn superseded(&self) -> bool {
+        if self.cold {
+            return true;
+        }
         match (self.socket_id, file_id(&self.socket_path)) {
             (Some(ours), Some(now)) => ours != now,
             _ => false,
@@ -344,7 +364,11 @@ impl Incumbent {
     /// whatever the flock says: between handoffs it has released the flock to
     /// seal. Only a control socket nobody listens on (its owner died) leaves O
     /// the incumbent.
-    fn recover_acquire(&mut self, bound: Instant) -> std::result::Result<ik::Event, Error> {
+    fn recover_acquire(
+        &mut self,
+        bound: Instant,
+        lock: &mut Option<DataDirLock>,
+    ) -> std::result::Result<ik::Event, Error> {
         loop {
             // Checked before the acquire: grabbing the flock even for a moment
             // would fail the successor of the next handoff, which acquires it
@@ -353,8 +377,8 @@ impl Incumbent {
                 return Ok(ik::Event::TakenOver);
             }
             match DataDirLock::acquire(&self.data_dir) {
-                Ok(lock) => {
-                    self.lock = Some(lock);
+                Ok(taken) => {
+                    *lock = Some(taken);
                     return Ok(ik::Event::AcquireOk);
                 }
                 Err(Error::LockHeld { .. }) if Instant::now() >= bound => {
@@ -422,6 +446,47 @@ impl Incumbent {
         }
         self.killed = true;
         ik::Event::SuccessorKilled
+    }
+}
+
+impl Incumbent {
+    /// Bind the control socket for **cold-start** use only.
+    ///
+    /// "Cold start" means this process has no prior incumbent to displace —
+    /// either the very first startup, or a recovery after a crash where the
+    /// prior process is already gone. The bind unlinks any stale file at
+    /// `socket_path`, which is safe in those scenarios.
+    ///
+    /// # Do not call from a successor before `Ready`
+    ///
+    /// A successor process must NOT call this before
+    /// [`Successor::announce_ready`] returns — doing so unlinks the prior
+    /// incumbent's still-valid path-binding and breaks the supervisor's
+    /// abort path. From a successor, prefer
+    /// [`Successor::announce_and_bind`], which orders `Ready` and bind in
+    /// one call.
+    pub fn bind_cold_start(socket_path: &Path, lock: DataDirLock) -> Result<Self> {
+        bind_replacing(socket_path, lock)
+    }
+
+    /// Successor-side bind, called by [`crate::BegunSuccessor::announce_and_bind`]
+    /// immediately after `Ready` has been sent. The supervisor has by then
+    /// read `Ready` and is committing `O`. Unlinking the prior incumbent's
+    /// path binding is safe: if the supervisor aborts instead, the prior
+    /// incumbent republishes its own control socket after it resumes.
+    ///
+    /// Shares its implementation with [`Self::bind_cold_start`]; the
+    /// separate entry point exists so callers see a name that reflects the
+    /// preconditions appropriate to their context.
+    pub(crate) fn bind_after_ready(socket_path: &Path, lock: DataDirLock) -> Result<Self> {
+        bind_replacing(socket_path, lock)
+    }
+
+    /// Set the implementation-defined build identifier announced in `Hello`.
+    /// Defaults to empty if unset.
+    pub fn with_build_id(mut self, build_id: Vec<u8>) -> Self {
+        self.build_id = build_id;
+        self
     }
 
     pub fn serve<D: Drainable + 'static>(mut self, drainable: D) -> Result<()> {
@@ -658,7 +723,7 @@ impl Incumbent {
                 }
                 ik::Action::AwaitTakeover => {
                     let bound = Instant::now() + COMMIT_TAKEOVER;
-                    match self.recover_acquire(bound) {
+                    match self.takeover.recover_acquire(bound, &mut self.lock) {
                         Ok(event) => Some(event),
                         Err(e) => {
                             last_err = Some(e);
@@ -666,13 +731,16 @@ impl Incumbent {
                         }
                     }
                 }
-                ik::Action::KillSuccessor => Some(self.kill_successor()),
+                ik::Action::KillSuccessor => Some(self.takeover.kill_successor()),
+                ik::Action::ColdTry => {
+                    unreachable!("BUG: ColdTry runs only in acquire_cold_start")
+                }
                 ik::Action::AcquireLock { retry } => {
                     let acquired = if retry {
-                        let bound = self.recover_bound();
-                        self.recover_acquire(bound)
+                        let bound = self.takeover.recover_bound();
+                        self.takeover.recover_acquire(bound, &mut self.lock)
                     } else {
-                        DataDirLock::acquire(&self.data_dir).map(|lock| {
+                        DataDirLock::acquire(&self.takeover.data_dir).map(|lock| {
                             self.lock = Some(lock);
                             ik::Event::AcquireOk
                         })
@@ -685,10 +753,10 @@ impl Incumbent {
                         }
                     }
                 }
-                ik::Action::Rebind => match sock::bind_socket(&self.socket_path) {
+                ik::Action::Rebind => match sock::bind_socket(&self.takeover.socket_path) {
                     Ok(listener) => {
                         self.listener = listener;
-                        self.socket_id = file_id(&self.socket_path);
+                        self.takeover.socket_id = file_id(&self.takeover.socket_path);
                         Some(ik::Event::RebindOk)
                     }
                     Err(e) => {
@@ -765,6 +833,9 @@ impl Incumbent {
                 ik::Action::Exit(ik::ExitKind::Committed) => return Driven::Committed,
                 ik::Action::Exit(ik::ExitKind::TakenOver) => return Driven::TakenOver,
                 ik::Action::Exit(ik::ExitKind::SuccessorStuck) => return Driven::Stuck,
+                ik::Action::Exit(ik::ExitKind::ColdStarted | ik::ExitKind::HolderLive) => {
+                    unreachable!("BUG: a cold start's exit in a serving incumbent")
+                }
                 ik::Action::Exit(ik::ExitKind::ResumeFailed) => {
                     let e = last_err
                         .take()
@@ -796,13 +867,129 @@ impl Incumbent {
                     && kernel.wait == ik::Wait::Drain
                     && kernel.session.active == Some(id)
                 {
-                    self.handoff = Some(HandoffClock {
+                    self.takeover.handoff = Some(HandoffClock {
                         deadline_at: Instant::now() + Duration::from_millis(deadline_ms),
                         successor: Some((pid, process::start_id(pid))),
                     });
-                    self.killed = false;
+                    self.takeover.killed = false;
                 }
             }
+        }
+    }
+}
+
+/// Take the data-dir flock at process start (a cold start), and, if it is held
+/// by the successor of a handoff that died with its incumbent and never bound,
+/// wait for it and reap it.
+///
+/// A successor that holds the flock and hangs in init has nobody to kill it
+/// once the incumbent and the supervisor are gone: the service manager
+/// restarts the process, and a plain [`DataDirLock::acquire`] refuses for ever.
+/// This returns the flock (the caller then binds with
+/// [`Incumbent::bind_cold_start`]) in these cases:
+///
+/// - the flock is free;
+/// - it is held by the process `journal` names as the successor of an
+///   in-progress handoff (pid and start id both match), nobody listens on the
+///   control socket, and the handoff's bound has passed: that process is killed
+///   (only while its start id is still the journaled one) and the flock taken.
+///
+/// If the successor binds the control socket while this waits, it is the
+/// incumbent: [`Error::Superseded`]. Any other holder (no journal, other ids,
+/// no start id on this platform, a live incumbent) is [`Error::LockHeld`], as
+/// from `acquire`. The decisions are the incumbent kernel's, shared with the
+/// recovery after a lost supervisor.
+pub fn acquire_cold_start(
+    data_dir: &Path,
+    socket_path: &Path,
+    journal: Option<&Path>,
+) -> Result<DataDirLock> {
+    let mut takeover = Takeover {
+        data_dir: data_dir.to_path_buf(),
+        socket_path: socket_path.to_path_buf(),
+        socket_id: None,
+        handoff: None,
+        killed: false,
+        cold: true,
+    };
+    let mut lock: Option<DataDirLock> = None;
+    let mut held_by = 0;
+    let mut last_err: Option<Error> = None;
+    let (mut kernel, first) = ik::State::cold_start();
+    let mut pending: VecDeque<ik::Action> = first.into();
+    loop {
+        let action = pending
+            .pop_front()
+            .expect("BUG: incumbent kernel batch ended without a result-yielding action");
+        // Not traced: the conformance checker's world has one cold start (P0's)
+        // and a process that waits out a hung successor is a second one.
+        let event = match action {
+            ik::Action::ColdTry => Some(match DataDirLock::acquire(data_dir) {
+                Ok(l) => {
+                    lock = Some(l);
+                    ik::Event::AcquireOk
+                }
+                Err(Error::LockHeld { holder_pid }) => {
+                    held_by = holder_pid;
+                    takeover.cold_holder(holder_pid, journal)
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    ik::Event::AcquireErr
+                }
+            }),
+            ik::Action::AcquireLock { retry: true } => {
+                let bound = takeover.recover_bound();
+                match takeover.recover_acquire(bound, &mut lock) {
+                    Ok(event) => Some(event),
+                    Err(e) => {
+                        last_err = Some(e);
+                        Some(ik::Event::AcquireErr)
+                    }
+                }
+            }
+            ik::Action::KillSuccessor => Some(takeover.kill_successor()),
+            ik::Action::Exit(ik::ExitKind::ColdStarted) => {
+                return Ok(lock.take().expect("BUG: ColdStarted without the flock"));
+            }
+            ik::Action::Exit(ik::ExitKind::HolderLive) => {
+                return Err(Error::LockHeld {
+                    holder_pid: held_by,
+                });
+            }
+            ik::Action::Exit(ik::ExitKind::TakenOver) => return Err(Error::Superseded),
+            ik::Action::Exit(ik::ExitKind::SuccessorStuck) => {
+                return Err(Error::Timeout("hung successor to release the flock"));
+            }
+            ik::Action::Exit(ik::ExitKind::LockLost) => {
+                return Err(last_err
+                    .take()
+                    .expect("BUG: LockLost without an acquire error"));
+            }
+            ik::Action::AcquireLock { retry: false }
+            | ik::Action::ReadFrame
+            | ik::Action::CallDrain { .. }
+            | ik::Action::CallSeal
+            | ik::Action::CallResume
+            | ik::Action::AwaitTakeover
+            | ik::Action::Rebind
+            | ik::Action::ReleaseLock
+            | ik::Action::Send(_)
+            | ik::Action::SendBestEffort(_)
+            | ik::Action::SendHeartbeat
+            | ik::Action::Crash(_)
+            | ik::Action::SessionError(_)
+            | ik::Action::EndSession(_)
+            | ik::Action::CloseStream
+            | ik::Action::NextSession
+            | ik::Action::Exit(ik::ExitKind::Committed | ik::ExitKind::ResumeFailed) => {
+                unreachable!("BUG: the cold-start kernel emitted a serving action")
+            }
+        };
+        if let Some(event) = event {
+            let (next, actions) = ik::step(std::mem::take(&mut kernel), event);
+            kernel = next;
+            pending = actions.into();
         }
     }
 }

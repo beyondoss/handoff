@@ -166,6 +166,10 @@ struct Proc {
     /// acquires, announces or binds again (a hung init). It holds whatever it
     /// held when it hung.
     hung: bool,
+    /// A cold start's identification of the flock holder: the journal names it
+    /// as the successor of an in-progress handoff (pid and start id). The only
+    /// process its kill may signal.
+    holder_named: bool,
 }
 
 impl Proc {
@@ -187,6 +191,7 @@ impl Proc {
             resumes: 0,
             resumed_ok: false,
             hung: false,
+            holder_named: false,
         }
     }
 }
@@ -298,7 +303,19 @@ struct W {
     /// settle bound, O's takeover bound): a handoff that a timer aborted owes
     /// no commit (L3).
     timer_fired: bool,
+    /// The service manager restarted the unit after the incumbent died: slot
+    /// `COLD` is a cold start (`acquire_cold_start`).
+    cold_starts: u8,
 }
+
+/// The slot of a cold start that follows the original incumbent's death. The
+/// configurations that have it run at most two handoffs, so it is free.
+const COLD: usize = MAX_PROCS - 1;
+
+/// The service manager restarts a process that exits: a cold start that
+/// refuses (a live incumbent holds the flock) is tried again, up to this many
+/// starts.
+const MAX_COLD_STARTS: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Who {
@@ -363,6 +380,10 @@ enum Act {
         p: usize,
         ok: bool,
     },
+    /// The service manager restarts the unit after O died.
+    CStart,
+    /// A cold start's first try at the flock (`ColdTry`).
+    OColdTry(usize),
     OAcqOk(usize),
     OAcqErr(usize),
     /// The recovery wait ends: a successor owns the control socket.
@@ -429,6 +450,10 @@ struct Proto {
     /// The platform cannot read a process start id (not Linux, macOS or
     /// FreeBSD): a restart cannot verify the orphaned successor's identity.
     no_start_id: bool,
+    /// After the original incumbent dies the service manager cold-starts it
+    /// (`acquire_cold_start`): the cold start's decisions are the incumbent
+    /// kernel's, started by `State::cold_start`.
+    cold_start: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -895,6 +920,14 @@ impl Proto {
         } else if self.restart && s.restarts < self.max_restarts {
             out.push(Act::SRestart);
         }
+        if self.cold_start
+            && w.cold_starts < MAX_COLD_STARTS
+            && !w.ps[COLD].alive
+            && !w.ps[0].alive
+            && w.crashes > 0
+        {
+            out.push(Act::CStart);
+        }
         // ---- processes
         for p in 0..MAX_PROCS {
             let pr = &w.ps[p];
@@ -929,6 +962,7 @@ impl Proto {
                             }
                         }
                         ik::Action::KillSuccessor => out.push(Act::OKill(p)),
+                        ik::Action::ColdTry => out.push(Act::OColdTry(p)),
                         ik::Action::AcquireLock { retry: true } | ik::Action::AwaitTakeover => {
                             // The recovery wait: a control socket that is not
                             // O's and belongs to a live process is the
@@ -1037,6 +1071,11 @@ impl Proto {
                     Some(ik::Action::AcquireLock { retry: true } | ik::Action::AwaitTakeover)
                 )
                 && !s_probing
+                // A cold start's bound is the handoff's deadline: a successor
+                // that is making progress binds within it, so the bound
+                // elapses only over a hung holder.
+                && (!w.ps[p].inc.as_ref().is_some_and(|k| k.cold)
+                    || w.flock.is_some_and(|h| w.ps[h].hung))
                 // The wait keeps going while a takeover or the flock is
                 // available to it.
                 && !(w.sock_owner != p && w.ps[w.sock_owner].alive)
@@ -1135,6 +1174,7 @@ impl Model for Proto {
             reap_failed: false,
             clear_broken: false,
             timer_fired: false,
+            cold_starts: 0,
         }]
     }
 
@@ -1649,6 +1689,39 @@ impl Model for Proto {
                 };
                 o_feed(&mut w, p, ev);
             }
+            Act::CStart => {
+                w.cold_starts += 1;
+                let (k, q) = ik::State::cold_start();
+                w.ps[COLD].alive = true;
+                w.ps[COLD].inc = Some(k);
+                w.ps[COLD].iq = q;
+            }
+            Act::OColdTry(p) => {
+                w.ps[p].iq.remove(0);
+                let ev = if w.flock.is_none() {
+                    w.flock = Some(p);
+                    ik::Event::AcquireOk
+                } else {
+                    // The journal names the holder as the successor of an
+                    // in-progress handoff, and (where the platform has start
+                    // ids) its start id is the journaled one.
+                    let named = !self.no_start_id
+                        && matches!(
+                            w.disk,
+                            Some(Phase::Sealing | Phase::AwaitingReady | Phase::Committed)
+                        )
+                        && w.flock == Some(w.disk_n);
+                    w.ps[p].holder_named = named;
+                    if named {
+                        w.ps[p].named_n = w.disk_n;
+                    }
+                    ik::Event::ColdHeld {
+                        named,
+                        listener: w.ps[w.sock_owner].alive,
+                    }
+                };
+                o_feed(&mut w, p, ev);
+            }
             Act::OAcqOk(p) => {
                 w.ps[p].iq.remove(0);
                 if w.ps[p].committed_recv && w.ps[w.ps[p].committed_n].alive {
@@ -1677,7 +1750,17 @@ impl Model for Proto {
                     ik::Event::TakenOver
                 } else {
                     let n = w.ps[p].named_n;
-                    if w.ps[n].alive {
+                    // P5 for a cold start: it signals only the process it
+                    // identified from the journal (no process at all when it
+                    // identified none), and only one that is hung (the bound
+                    // is the handoff's deadline).
+                    if w.ps[p].inc.as_ref().is_some_and(|k| k.cold)
+                        && (!w.ps[p].holder_named
+                            || (w.ps[n].alive && (!w.ps[n].hung || w.ps[n].bound)))
+                    {
+                        w.viol |= V_P5;
+                    }
+                    if n < MAX_PROCS && w.ps[n].alive {
                         kill(&mut w, n);
                     }
                     ik::Event::SuccessorKilled
@@ -1885,7 +1968,9 @@ impl Model for Proto {
                 if w.viol & V_P10 != 0 {
                     return false;
                 }
-                if !m.terminal(w) || w.crash_after_report {
+                // A cold start after the report is a new process: what the
+                // report said was true when it was made.
+                if !m.terminal(w) || w.crash_after_report || w.cold_starts > 0 {
                     return true;
                 }
                 match w.report {
@@ -1951,6 +2036,32 @@ impl Model for Proto {
                     return false;
                 }
                 if w.crashes != 0 || w.faults != w.hangs {
+                    return true;
+                }
+                (0..MAX_PROCS).filter(|&p| Proto::serving(w, p)).count() == 1
+            }),
+            // O died after `SealComplete` and its successor hangs holding the
+            // flock: the cold start the service manager runs reaps it and
+            // serves (no process holds the flock while hung; exactly one
+            // serves). Where the platform has no start id the cold start
+            // cannot identify the holder and refuses, so the property is owed
+            // only with start ids.
+            Property::always("L6 cold-start-reaps-hung-successor", |m, w: &W| {
+                // Owed while the service manager still has a start to spend.
+                if !m.cold_start
+                    || m.no_start_id
+                    || w.cold_starts == 0
+                    || w.cold_starts >= MAX_COLD_STARTS
+                    || !m.terminal(w)
+                {
+                    return true;
+                }
+                let holds =
+                    (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].hung && w.flock == Some(p));
+                if holds {
+                    return false;
+                }
+                if w.crashes != 1 || w.faults != w.hangs {
                     return true;
                 }
                 (0..MAX_PROCS).filter(|&p| Proto::serving(w, p)).count() == 1
@@ -2057,6 +2168,16 @@ impl Model for Proto {
                 // once it reads the end of S's connection; the state reached is
                 // the restart that found it still there.
                 |_, w: &W| w.reap_failed && w.disk.is_some() && w.ps[w.disk_n].alive,
+            ),
+            Property::sometimes(
+                "reach-cold: hung successor reaped by the cold start, which serves",
+                |m, w: &W| {
+                    m.terminal(w)
+                        && w.cold_starts > 0
+                        && w.hangs > 0
+                        && !w.ps[w.n_idx].alive
+                        && Proto::serving(w, COLD)
+                },
             ),
             Property::sometimes("reach: O gave up its flock re-acquire", |m, w: &W| {
                 m.terminal(w) && !w.ps[0].alive && w.crashes == 1 && w.victim == Some(Victim::S)
@@ -2225,6 +2346,13 @@ impl Proto {
                 gc(&mut w.ochan);
             }
             ik::Action::NextSession => {}
+            // A cold start owns the flock: its caller binds the control socket
+            // and serves.
+            ik::Action::Exit(ik::ExitKind::ColdStarted) => {
+                w.ps[p].inc = Some(ik::State::new());
+                w.ps[p].cons = Cons::Serving;
+                w.sock_owner = p;
+            }
             ik::Action::Exit(_) => {
                 kill(w, p);
                 // An embedded supervisor is a thread of this process.
@@ -2238,6 +2366,7 @@ impl Proto {
             | ik::Action::CallResume
             | ik::Action::Rebind
             | ik::Action::KillSuccessor
+            | ik::Action::ColdTry
             | ik::Action::AwaitTakeover
             | ik::Action::AcquireLock { .. } => {
                 unreachable!("result-yielding action executed as OExec")
@@ -2412,7 +2541,12 @@ impl Proto {
 /// counterexample (it is printed); every other one must hold. `sometimes`
 /// properties must be reached unless named in `unreached`.
 fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'static str]) {
-    let (hang_n, embedded, no_start_id) = (proto.hang_n, proto.embedded, proto.no_start_id);
+    let (hang_n, embedded, no_start_id, cold_start) = (
+        proto.hang_n,
+        proto.embedded,
+        proto.no_start_id,
+        proto.cold_start,
+    );
     let checker = proto.checker().threads(4).spawn_bfs().join();
     let states = checker.unique_state_count();
     eprintln!("[{name}] unique states: {states}");
@@ -2425,6 +2559,7 @@ fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'s
             if (p.name.starts_with("reach-hang") && !hang_n)
                 || (p.name.starts_with("reach-embedded") && !embedded)
                 || (p.name.starts_with("reach-nostartid") && !no_start_id)
+                || (p.name.starts_with("reach-cold") && !cold_start)
             {
                 continue;
             }
@@ -2492,6 +2627,7 @@ fn main_cfg() -> Proto {
         embedded: false,
         hang_n: false,
         no_start_id: false,
+        cold_start: false,
     }
 }
 
@@ -2715,6 +2851,60 @@ fn model_embedded_hung_successor() {
     );
 }
 
+/// O dies (and with it the supervisor embedded in it) while a successor that
+/// holds the flock hangs: the service manager's cold start waits out the
+/// bound, kills it (identified by the journal) and serves.
+#[test]
+fn model_cold_start_reaps_hung_successor_embedded() {
+    check(
+        "cold-embedded",
+        Proto {
+            embedded: true,
+            hang_n: true,
+            cold_start: true,
+            max_crashes: 1,
+            ..main_cfg()
+        },
+        &[],
+        &["reach: committed, N serving"],
+    );
+}
+
+/// The same with the supervisor a separate process: O and S both crash, or S
+/// outlives O and reaps the successor itself.
+#[test]
+fn model_cold_start_reaps_hung_successor() {
+    check(
+        "cold",
+        Proto {
+            hang_n: true,
+            cold_start: true,
+            max_crashes: 2,
+            ..main_cfg()
+        },
+        &[],
+        &[],
+    );
+}
+
+/// Without a start id the cold start cannot identify the holder: it refuses
+/// (as `acquire` does) and kills nothing. L6 is not owed here; P5 is.
+#[test]
+fn model_cold_start_without_start_id_kills_nothing() {
+    check(
+        "cold-no-start-id",
+        Proto {
+            hang_n: true,
+            cold_start: true,
+            no_start_id: true,
+            max_crashes: 2,
+            ..main_cfg()
+        },
+        &[],
+        &["reach-nostartid: restart kept the journal over an orphan"],
+    );
+}
+
 /// One stale-id frame per run, no crashes.
 #[test]
 fn model_stale_ids() {
@@ -2927,6 +3117,31 @@ fn probe_configs() {
         "embedded-hung",
         Proto {
             embedded: true,
+            ..hung.clone()
+        },
+    );
+    probe(
+        "cold-embedded",
+        Proto {
+            embedded: true,
+            cold_start: true,
+            ..hung.clone()
+        },
+    );
+    probe(
+        "cold",
+        Proto {
+            cold_start: true,
+            max_crashes: 2,
+            ..hung.clone()
+        },
+    );
+    probe(
+        "cold-no-start-id",
+        Proto {
+            cold_start: true,
+            no_start_id: true,
+            max_crashes: 2,
             ..hung.clone()
         },
     );

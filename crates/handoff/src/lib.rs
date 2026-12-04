@@ -35,7 +35,7 @@ mod util;
 pub use drainable::{DrainReport, Drainable, ReadinessSnapshot, SealReport, StateSnapshot};
 pub use error::{Error, Result};
 pub use fd::{arrange_inherited_fds_on_spawn, pass_listener_fds_on_spawn};
-pub use incumbent::Incumbent;
+pub use incumbent::{Incumbent, acquire_cold_start};
 pub use lock::DataDirLock;
 pub use protocol::HandoffId;
 pub use role::{

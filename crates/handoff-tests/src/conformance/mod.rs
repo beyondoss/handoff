@@ -187,6 +187,7 @@ fn io(a: &Act) -> Io {
                 Yields(&["AcquireOk", "AcquireErr", "TakenOver", "TakeoverTimedOut"])
             }
             ik::Action::KillSuccessor => Yields(&["TakenOver", "SuccessorKilled", "KillFailed"]),
+            ik::Action::ColdTry => Yields(&["AcquireOk", "ColdHeld", "AcquireErr"]),
             ik::Action::Rebind => Yields(&["RebindOk", "RebindErr"]),
             ik::Action::Send(_) | ik::Action::SendHeartbeat => Fallible("SendFailed"),
             ik::Action::ReleaseLock

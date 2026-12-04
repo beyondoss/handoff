@@ -693,6 +693,7 @@ impl Supervisor {
         incumbent: (u32, Option<u64>),
         successor: (u32, Option<u64>),
         started_at_unix_ms: u64,
+        deadline: Duration,
     ) -> Result<()> {
         if let Some(path) = &self.journal_path {
             StateJournal {
@@ -703,6 +704,7 @@ impl Supervisor {
                 started_at_unix_ms,
                 successor_start: successor.1,
                 incumbent_start: incumbent.1,
+                deadline_ms: Some(deadline.as_millis() as u64),
             }
             .write_atomic(path)?;
         }
@@ -860,6 +862,7 @@ impl Run<'_> {
             (self.o_pid, self.o_start),
             (self.successor_pid, self.successor_start),
             self.started_unix_ms,
+            self.spec.deadline,
         )
     }
 
@@ -1518,6 +1521,7 @@ mod tests {
                 started_at_unix_ms: 0,
                 successor_start: None,
                 incumbent_start: None,
+                deadline_ms: None,
             }
             .write_atomic(&journal)
             .unwrap();
