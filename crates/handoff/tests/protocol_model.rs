@@ -140,6 +140,10 @@ struct Proc {
     resumes: u8,
     /// Ghost for P9b: a resume returned Ok since the last drain.
     resumed_ok: bool,
+    /// A successor that is alive but makes no progress: it never reads,
+    /// acquires, announces or binds again (a hung init). It holds whatever it
+    /// held when it hung.
+    hung: bool,
 }
 
 impl Proc {
@@ -158,6 +162,7 @@ impl Proc {
             committed_recv: false,
             resumes: 0,
             resumed_ok: false,
+            hung: false,
         }
     }
 }
@@ -178,7 +183,13 @@ struct Sup {
     /// S received `Ready` carrying the current id (for P4/P5).
     got_ready: bool,
     outcome: Option<sk::Done>,
+    /// What S's last decisive observation was (`B_*`): the evidence behind
+    /// an `Aborted` report.
+    basis: u8,
 }
+
+/// S read O's `Resumed` answer to `ResumeAfterAbort`.
+const B_RESUMED: u8 = 1;
 
 const F_HELLO_N: u8 = 1;
 const F_DRAINED: u8 = 2;
@@ -195,6 +206,8 @@ const V_P7: u16 = 16;
 const V_P8: u16 = 32;
 const V_P9: u16 = 64;
 const V_P9B: u16 = 128;
+/// P10 at the instant S reported: the world did not match the report.
+const V_P10: u16 = 256;
 
 /// What L1 owes after a crash, by who crashed and how far the handoff had
 /// got. Decided at the instant of the crash.
@@ -230,15 +243,20 @@ struct W {
     victim: Option<Victim>,
     viol: u16,
     resume_failed: bool,
-    /// S's decision at the step the kernel emitted its `Return`.
+    /// S's report, made when its `Return` executes.
     report: Option<bool>,
     /// A process crashed after S decided (the report may no longer hold).
     crash_after_report: bool,
+    /// Successors that hung (a fault each).
+    hangs: u8,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Who {
     S,
+    /// The supervisor thread panics inside an embedding process: its
+    /// `ChildGuard` kills N if still armed, and the incumbent lives on.
+    SPanic,
     P(usize),
 }
 
@@ -305,6 +323,8 @@ enum Act {
     NAnnounce(usize),
     NBind(usize),
     Crash(Who),
+    /// N stops making progress (alive, holding what it holds).
+    NHang(usize),
     Inject(Stale),
 }
 
@@ -329,6 +349,12 @@ struct Proto {
     only_stale: Option<&'static str>,
     /// The protocol version every link negotiated.
     proto: u16,
+    /// S is a thread of the incumbent's process (`handoff-support`'s
+    /// `runtime.rs`): a crash takes O and S together, and S can also panic
+    /// alone.
+    embedded: bool,
+    /// A successor can hang (alive, never makes progress again).
+    hang_n: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -387,18 +413,64 @@ fn chan_of(w: &mut W, peer: sk::Peer) -> &mut Option<Chan> {
 fn s_feed(w: &mut W, ev: sk::Event) {
     let k = w.s.k.take().expect("S has a kernel");
     let (k, acts) = sk::step(k, ev);
-    for a in &acts {
-        if let sk::Action::Return(d) = a {
-            match d {
-                sk::Done::Committed => w.report = Some(true),
-                sk::Done::Aborted(_) => w.report = Some(false),
-                sk::Done::ResumeFailed(_) | sk::Done::Err(_) => {}
-            }
-            w.crash_after_report = false;
-        }
-    }
     w.s.k = Some(k);
     w.s.q = acts;
+    s_fuse(w);
+}
+
+/// An action only S itself can observe: no other process can tell whether it
+/// ran before or after any other step.
+fn local(a: &sk::Action) -> bool {
+    matches!(
+        a,
+        sk::Action::JournalClear
+            | sk::Action::Crash(_)
+            | sk::Action::ForgetChild
+            | sk::Action::ReleaseChild
+    )
+}
+
+/// S reports when its `Return` executes. Where `Return` follows the event that
+/// decided it through local actions only, the shell runs them back to back
+/// with the read that produced the event, so no other process's step can fall
+/// between the observation and the report: they are one transition. (A
+/// process that dies after the observation died after the report.) Where
+/// anything else sits between (a send, a kill), they are separate transitions
+/// and the world may change in between.
+fn s_fuse(w: &mut W) {
+    let Some(ret) = w.s.q.iter().position(|a| matches!(a, sk::Action::Return(_))) else {
+        return;
+    };
+    if !w.s.q[..ret].iter().all(local) {
+        return;
+    }
+    let mut batch: Vec<sk::Action> = w.s.q.drain(..=ret).collect();
+    if batch[..ret].contains(&sk::Action::JournalClear) {
+        w.disk = None;
+    }
+    if let Some(sk::Action::Return(d)) = batch.pop() {
+        s_return(w, d);
+    }
+}
+
+/// Execute `Return`: record the report and judge P10 at this instant.
+fn s_return(w: &mut W, done: sk::Done) {
+    let committed = match &done {
+        sk::Done::Committed => Some(true),
+        sk::Done::Aborted(_) => Some(false),
+        sk::Done::ResumeFailed(_) | sk::Done::Err(_) => None,
+    };
+    if let Some(c) = committed {
+        w.report = Some(c);
+        w.crash_after_report = false;
+        if !Proto::true_at_report(w, c) {
+            w.viol |= V_P10;
+        }
+    }
+    w.s.outcome = Some(done);
+    w.s.k = None;
+    w.s.q.clear();
+    s_drop_conns(w);
 }
 
 fn o_feed(w: &mut W, p: usize, ev: ik::Event) {
@@ -540,6 +612,36 @@ impl Proto {
         w.ps[p].alive && w.ps[p].cons == Cons::Serving && w.flock == Some(p)
     }
 
+    /// O has decided to exit: its `Exit` is queued or done. (Where one crash
+    /// is all that has happened, a dead O exited.)
+    fn o_exiting(w: &W) -> bool {
+        let o = w.o_idx;
+        o < MAX_PROCS
+            && (!w.ps[o].alive
+                || w.ps[o].iq.iter().any(|a| matches!(a, ik::Action::Exit(_)))
+                || w.ps[o]
+                    .inc
+                    .as_ref()
+                    .is_some_and(|k| k.wait == ik::Wait::Exited))
+    }
+
+    /// P10 at the instant S reports. `Committed`: N serves and owns the
+    /// control socket. `Aborted`: O serves and owns it again, judged where
+    /// S's evidence is O's own answer; the other aborts (S read `SealFailed`
+    /// while O's resume is still running, or a version-1 peer that never
+    /// answers) are judged at quiescence only.
+    fn true_at_report(w: &W, committed: bool) -> bool {
+        let n = w.n_idx;
+        if committed {
+            return Proto::serving(w, n) && w.sock_owner == n;
+        }
+        if w.s.basis != B_RESUMED {
+            return true;
+        }
+        let o = w.o_idx;
+        Proto::serving(w, o) && w.sock_owner == o && !Proto::serving(w, n)
+    }
+
     /// Nothing can happen any more except faults: no process step, no
     /// timeout, no S start or restart.
     fn terminal(&self, w: &W) -> bool {
@@ -588,7 +690,7 @@ impl Proto {
                     sk::Action::CheckChild => out.push(Act::SCheckChild),
                     sk::Action::CheckPeer(_) => out.push(Act::SCheckPeer),
                     sk::Action::HelloN => {
-                        if w.ps[w.n_idx].alive {
+                        if w.ps[w.n_idx].alive && !w.ps[w.n_idx].hung {
                             out.push(Act::SHelloOk);
                         } else {
                             out.push(Act::SHelloFail);
@@ -705,7 +807,9 @@ impl Proto {
                     }
                 }
             }
-            if let Some(k) = &pr.succ {
+            if let Some(k) = &pr.succ
+                && !pr.hung
+            {
                 if let Some(head) = pr.nq.first() {
                     match head {
                         nk::Action::ReadFrame => {
@@ -816,6 +920,7 @@ impl Model for Proto {
                 facts: 0,
                 got_ready: false,
                 outcome: None,
+                basis: 0,
             },
             ps,
             flock: Some(0),
@@ -833,6 +938,7 @@ impl Model for Proto {
             resume_failed: false,
             report: None,
             crash_after_report: false,
+            hangs: 0,
         }]
     }
 
@@ -917,6 +1023,14 @@ impl Model for Proto {
                     out.push(Act::OHook { p, ok: false });
                 }
             }
+            if self.hang_n {
+                for p in 0..MAX_PROCS {
+                    let pr = &w.ps[p];
+                    if pr.alive && pr.succ.is_some() && !pr.bound && !pr.hung {
+                        out.push(Act::NHang(p));
+                    }
+                }
+            }
             if self.inject {
                 let o_open = matches!(&w.ochan, Some(c) if c.s_open && c.p_open);
                 let n_open = matches!(&w.nchan, Some(c) if c.s_open && c.p_open);
@@ -945,7 +1059,11 @@ impl Model for Proto {
         }
         if w.crashes < self.max_crashes {
             if w.s.alive {
-                out.push(Act::Crash(Who::S));
+                out.push(Act::Crash(if self.embedded {
+                    Who::SPanic
+                } else {
+                    Who::S
+                }));
             }
             for p in 0..MAX_PROCS {
                 if w.ps[p].alive {
@@ -965,6 +1083,7 @@ impl Model for Proto {
                 w.s.got_ready = false;
                 w.s.reading = None;
                 w.s.outcome = None;
+                w.s.basis = 0;
                 w.report = None;
                 w.crash_after_report = false;
                 let (k, q) = sk::start(id);
@@ -1080,6 +1199,9 @@ impl Model for Proto {
                     }
                     Message::Ready { handoff_id, .. } if *handoff_id == hid(w.started) => {
                         w.s.got_ready = true
+                    }
+                    Message::Resumed { handoff_id } if *handoff_id == hid(w.started) => {
+                        w.s.basis = B_RESUMED
                     }
                     _ => {}
                 }
@@ -1321,18 +1443,40 @@ impl Model for Proto {
                 w.ps[p].inc = Some(ik::State::new());
                 w.sock_owner = p;
             }
+            Act::NHang(p) => {
+                w.faults += 1;
+                w.hangs += 1;
+                w.ps[p].hung = true;
+            }
             Act::Crash(who) => {
                 w.crashes += 1;
                 if w.report.is_some() {
                     w.crash_after_report = true;
                 }
+                // In an embedding process S shares P0's fate.
+                let with_s = self.embedded && who == Who::P(0);
                 let v = match who {
-                    Who::S => Victim::S,
+                    Who::S | Who::SPanic => Victim::S,
                     Who::P(p) => {
                         if w.report.is_some() {
                             Victim::AtMostOne
+                        } else if with_s {
+                            // O and S are one process. Once `Begin` is sent N
+                            // is bound to take over (it reads `Begin` from
+                            // the socket even if S is gone, and the flock is
+                            // free); before it, at most O's flock is free and
+                            // the service manager cold-starts.
+                            if w.s.facts & F_BEGIN_SENT != 0 && w.ps[w.n_idx].alive {
+                                Victim::Exact
+                            } else {
+                                Victim::AtMostOne
+                            }
                         } else if p == w.n_idx {
-                            if w.s.got_ready {
+                            // N dying after `Ready` leaves exactly one server
+                            // while O has not yet decided to exit (it decides
+                            // on seeing N own the control socket): O then
+                            // recovers. Once O is exiting, N was the sole owner.
+                            if w.s.got_ready && Proto::o_exiting(&w) {
                                 Victim::AtMostOne
                             } else {
                                 Victim::Exact
@@ -1356,14 +1500,31 @@ impl Model for Proto {
                 };
                 w.victim.get_or_insert(v);
                 match who {
-                    Who::S => {
+                    Who::S | Who::SPanic => {
+                        // A panic unwinds `perform_handoff`: the guard kills N
+                        // if the kernel had not disarmed it.
+                        let armed = who == Who::SPanic
+                            && w.s.k.as_ref().is_some_and(|k| k.child_armed);
                         w.s.alive = false;
                         w.s.k = None;
                         w.s.q.clear();
                         w.s.rk = None;
                         s_drop_conns(&mut w);
+                        if armed {
+                            let n = w.n_idx;
+                            kill(&mut w, n);
+                        }
                     }
-                    Who::P(p) => kill(&mut w, p),
+                    Who::P(p) => {
+                        kill(&mut w, p);
+                        if with_s {
+                            w.s.alive = false;
+                            w.s.k = None;
+                            w.s.q.clear();
+                            w.s.rk = None;
+                            s_drop_conns(&mut w);
+                        }
+                    }
                 }
             }
             Act::Inject(st) => {
@@ -1415,6 +1576,9 @@ impl Model for Proto {
                 w.viol & V_P9B == 0
             }),
             Property::always("P10 reported-state-true", |m, w: &W| {
+                if w.viol & V_P10 != 0 {
+                    return false;
+                }
                 if !m.terminal(w) || w.crash_after_report {
                     return true;
                 }
@@ -1461,6 +1625,21 @@ impl Model for Proto {
                     || !matches!(w.s.outcome, Some(sk::Done::Aborted(_)))
                     || w.sock_owner == w.o_idx
             }),
+            // A hung successor that holds the flock is reaped, and with no
+            // crash and no fault but the hang, O ends up serving.
+            Property::always("L4 hung-successor-reaped", |m, w: &W| {
+                if !m.terminal(w) || w.hangs == 0 {
+                    return true;
+                }
+                let holds = (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].hung && w.flock == Some(p));
+                if holds {
+                    return false;
+                }
+                if w.crashes != 0 || w.faults != w.hangs {
+                    return true;
+                }
+                (0..MAX_PROCS).filter(|&p| Proto::serving(w, p)).count() == 1
+            }),
             Property::always("L3 retry-completes", |m, w: &W| {
                 if !m.terminal(w)
                     || !w.s.restarted
@@ -1504,6 +1683,28 @@ impl Model for Proto {
             }),
             Property::sometimes("reach: S crashed, N took over", |m, w: &W| {
                 m.terminal(w) && w.victim == Some(Victim::S) && Proto::serving(w, 1)
+            }),
+            Property::sometimes("reach-hang: hung successor reaped, O serving", |m, w: &W| {
+                m.terminal(w)
+                    && w.hangs > 0
+                    && w.crashes == 0
+                    && !w.ps[w.n_idx].alive
+                    && Proto::serving(w, w.o_idx)
+            }),
+            Property::sometimes("reach-embedded: process crash, N took over", |m, w: &W| {
+                m.terminal(w)
+                    && !w.ps[0].alive
+                    && !w.s.alive
+                    && w.crashes == 1
+                    && w.victim == Some(Victim::Exact)
+                    && Proto::serving(w, 1)
+            }),
+            Property::sometimes("reach-embedded: S panicked, O serving again", |m, w: &W| {
+                m.terminal(w)
+                    && w.victim == Some(Victim::S)
+                    && w.ps[0].alive
+                    && Proto::serving(w, 0)
+                    && w.report.is_none()
             }),
             Property::sometimes("reach: O gave up its flock re-acquire", |m, w: &W| {
                 m.terminal(w) && !w.ps[0].alive && w.crashes == 1 && w.victim == Some(Victim::S)
@@ -1592,12 +1793,7 @@ impl Proto {
             sk::Action::ForgetChild => {}
             // O is gone; N runs on alone.
             sk::Action::ReleaseChild => {}
-            sk::Action::Return(done) => {
-                w.s.outcome = Some(done);
-                w.s.k = None;
-                w.s.q.clear();
-                s_drop_conns(w);
-            }
+            sk::Action::Return(done) => s_return(w, done),
             sk::Action::ConnectO
             | sk::Action::SpawnN
             | sk::Action::HelloN
@@ -1704,6 +1900,7 @@ fn s_send(w: &mut W, peer: sk::Peer, m: Message, fail: bool, can_fail: bool) {
 /// counterexample (it is printed); every other one must hold. `sometimes`
 /// properties must be reached unless named in `unreached`.
 fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'static str]) {
+    let (hang_n, embedded) = (proto.hang_n, proto.embedded);
     let checker = proto.checker().threads(4).spawn_bfs().join();
     let states = checker.unique_state_count();
     eprintln!("[{name}] unique states: {states}");
@@ -1711,6 +1908,13 @@ fn check(name: &str, proto: Proto, expect_red: &[&'static str], unreached: &[&'s
     for p in checker.model().properties() {
         let d = checker.discovery(p.name);
         if matches!(p.expectation, stateright::Expectation::Sometimes) {
+            // Reachability of a configuration's own scenarios is required only
+            // in the configurations that have them.
+            if (p.name.starts_with("reach-hang") && !hang_n)
+                || (p.name.starts_with("reach-embedded") && !embedded)
+            {
+                continue;
+            }
             let reached = d.is_some();
             eprintln!(
                 "[{name}] {:<46} {}",
@@ -1761,6 +1965,8 @@ fn main_cfg() -> Proto {
         slow_restart: false,
         only_stale: None,
         proto: PV,
+        embedded: false,
+        hang_n: false,
     }
 }
 
@@ -1825,6 +2031,55 @@ fn model_one_handoff_fair_timeouts() {
             "reach: aborted, S reports O's failed resume",
             "reach: aborted, S reports O's failed resume",
         ],
+    );
+}
+
+/// S is a thread of the incumbent's process, as in `handoff-support`'s
+/// `runtime.rs` (SIGHUP spawns the supervisor thread in the incumbent; N is
+/// its child and outlives it: `KillMode=process`). A crash takes O and S
+/// together; the supervisor thread can also panic alone (its guard kills N
+/// while it is armed). L1 judges the combined crash as one fault.
+#[test]
+fn model_embedded() {
+    check(
+        "embedded",
+        Proto {
+            embedded: true,
+            ..main_cfg()
+        },
+        &[],
+        &["reach: O gave up its flock re-acquire"],
+    );
+}
+
+/// A successor that hangs (alive, holds the flock, never binds).
+#[test]
+fn model_hung_successor() {
+    check(
+        "hung-successor",
+        Proto {
+            hang_n: true,
+            max_crashes: 1,
+            ..main_cfg()
+        },
+        &[],
+        &[],
+    );
+}
+
+/// The embedded topology with a hung successor.
+#[test]
+fn model_embedded_hung_successor() {
+    check(
+        "embedded-hung-successor",
+        Proto {
+            embedded: true,
+            hang_n: true,
+            max_crashes: 1,
+            ..main_cfg()
+        },
+        &[],
+        &["reach: O gave up its flock re-acquire"],
     );
 }
 
@@ -1957,6 +2212,24 @@ fn probe_configs() {
         ..infallible.clone()
     };
     probe("main", main_cfg());
+    let embedded = Proto {
+        embedded: true,
+        ..main_cfg()
+    };
+    probe("embedded", embedded.clone());
+    let hung = Proto {
+        hang_n: true,
+        max_crashes: 1,
+        ..main_cfg()
+    };
+    probe("hung", hung.clone());
+    probe(
+        "embedded-hung",
+        Proto {
+            embedded: true,
+            ..hung.clone()
+        },
+    );
     probe(
         "v1-links",
         Proto {
