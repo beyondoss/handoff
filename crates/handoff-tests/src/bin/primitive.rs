@@ -11,6 +11,7 @@
 //! | `HANDOFF_CRASH_AT`       | If set + matches `crash_here!` point → exit 99 |
 //! | `HANDOFF_SEAL_FAILS_ONCE`| `"1"` → `Drainable::seal` returns Err once |
 //! | `HANDOFF_RESUME_FAILS`   | `"1"` → `Drainable::resume_after_abort` returns Err |
+//! | `HANDOFF_ACQUIRE_WAIT`   | `"1"` → a successor reaches the flock 300ms late and then retries (up to 30s) instead of failing at once |
 //!
 //! Markers emitted (under `HANDOFF_MARKER_DIR`):
 //!
@@ -81,7 +82,26 @@ fn run_successor(
     // The successor must hold the data-dir flock before binding the control
     // socket — this matches the architecture invariant: N refuses to write
     // until it holds the flock.
-    let lock = DataDirLock::acquire(data_dir).context("successor acquire flock")?;
+    let lock = if std::env::var("HANDOFF_ACQUIRE_WAIT").as_deref() == Ok("1") {
+        // A consumer that waits for the flock: an orphaned successor of a
+        // crashed handoff that waits like this takes it the moment the
+        // incumbent releases it.
+        // It starts late (slow init before it reaches the flock), so the
+        // incumbent recovering after the crash gets there first.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match DataDirLock::acquire(data_dir) {
+                Ok(lock) => break lock,
+                Err(handoff::Error::LockHeld { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                Err(e) => return Err(e).context("successor acquire flock"),
+            }
+        }
+    } else {
+        DataDirLock::acquire(data_dir).context("successor acquire flock")?
+    };
 
     crash_here!(primitive_points::N_BEFORE_ANNOUNCE_READY);
     // Optional artificial delay before `Ready` is written. Used by the

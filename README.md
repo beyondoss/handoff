@@ -53,6 +53,10 @@ impl Drainable for MyDrainable {
 
     fn resume_after_abort(&self) -> Result<()> {
         // Successor failed. Reopen your writer state and restart accepting.
+        // Called at most once per abort. If it returns `Err` the incumbent
+        // cannot serve, so it exits (`serve` returns `Error::ResumeFailed`)
+        // and the supervisor reports `Error::ResumeFailed`: let your own
+        // supervisor restart the process.
         self.db.reopen_writer()?;
         Ok(())
     }
@@ -107,9 +111,11 @@ fn main() -> anyhow::Result<()> {
             let db = MyDatabase::open(data_dir)?; // opens sealed snapshot
 
             // Send Ready and bind in one call. This is the safe path: by the
-            // time the bind runs, the supervisor has committed the prior
-            // incumbent, so we can take over the control-socket path
-            // without breaking the abort guarantee.
+            // time the bind runs, the supervisor has read Ready and is
+            // committing the prior incumbent (or is gone, and cannot abort),
+            // so we can take over the control-socket path. If the supervisor
+            // aborts instead it kills us and the prior incumbent republishes
+            // its own control socket.
             let incumbent = s.announce_and_bind(
                 ReadinessSnapshot {
                     listening_on: vec!["0.0.0.0:8080".into()],

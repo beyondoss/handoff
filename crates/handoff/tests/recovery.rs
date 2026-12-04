@@ -168,15 +168,32 @@ fn resume_after_abort_republishes_the_control_socket() {
     wait_for("O's control socket", || serves_hello(&r.sock));
 }
 
-/// The same after O lost S: recovery that acquires the flock republishes.
+/// The same after O lost S: recovery that acquires the flock republishes. The
+/// successor that rebound the path is dead (nothing listens), so O is the
+/// incumbent.
 #[test]
 fn recovery_republishes_the_control_socket() {
     let r = sealed();
-    let stale = handoff::bind_socket(&r.sock).unwrap();
+    drop(handoff::bind_socket(&r.sock).unwrap()); // a dead successor's socket
     drop(r.stream);
     wait_for("O to resume", || {
         r.drainable.state.lock().unwrap().resumed == 1
     });
-    drop(stale);
     wait_for("O's control socket", || serves_hello(&r.sock));
+}
+
+/// L3: a live process owns the control socket and the flock is free because it
+/// released it to seal for the next handoff. A stale O waiting in recovery
+/// must not take it, not even for a moment (the next successor acquires
+/// without waiting): it exits.
+#[test]
+fn recovery_does_not_take_a_flock_the_incumbent_released_to_seal() {
+    let r = sealed();
+    let _incumbent = handoff::bind_socket(&r.sock).unwrap(); // live, not accepting
+    drop(r.stream);
+    wait_for("O to exit", || r.serve.is_finished());
+    assert!(r.serve.join().unwrap().is_ok());
+    assert_eq!(r.drainable.state.lock().unwrap().resume_calls, 0);
+    // The flock was never taken: the next successor gets it.
+    DataDirLock::acquire(&r.data).expect("the flock is free");
 }

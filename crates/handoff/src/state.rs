@@ -47,6 +47,20 @@ pub struct StateJournal {
     pub successor_pid: Option<u32>,
     /// Unix millis when the handoff was initiated.
     pub started_at_unix_ms: u64,
+    /// The successor's start id ([`crate::process::start_id`]), so that a
+    /// restarted supervisor signals that process and not a later one that
+    /// reused the pid. `None` where the platform cannot tell.
+    pub successor_start: Option<u64>,
+}
+
+/// The journal as 0.1.x wrote it, without `successor_start`.
+#[derive(Deserialize)]
+struct StateJournalV1 {
+    handoff_id: HandoffId,
+    phase: Phase,
+    incumbent_pid: u32,
+    successor_pid: Option<u32>,
+    started_at_unix_ms: u64,
 }
 
 impl StateJournal {
@@ -84,7 +98,21 @@ impl StateJournal {
     /// Read a previously-persisted journal. `Ok(None)` if no journal exists.
     pub fn read(path: &Path) -> Result<Option<Self>> {
         match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(postcard::from_bytes(&bytes)?)),
+            Ok(bytes) => Ok(Some(match postcard::from_bytes(&bytes) {
+                Ok(j) => j,
+                // A journal written by 0.1.x ends before `successor_start`.
+                Err(e) => match postcard::from_bytes::<StateJournalV1>(&bytes) {
+                    Ok(v1) => Self {
+                        handoff_id: v1.handoff_id,
+                        phase: v1.phase,
+                        incumbent_pid: v1.incumbent_pid,
+                        successor_pid: v1.successor_pid,
+                        started_at_unix_ms: v1.started_at_unix_ms,
+                        successor_start: None,
+                    },
+                    Err(_) => return Err(e.into()),
+                },
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -127,13 +155,48 @@ mod tests {
             incumbent_pid: 1234,
             successor_pid: Some(5678),
             started_at_unix_ms: 1_700_000_000_000,
+            successor_start: Some(99),
         };
         original.write_atomic(&path).unwrap();
         let loaded = StateJournal::read(&path).unwrap().unwrap();
         assert_eq!(loaded.phase, Phase::Sealing);
         assert_eq!(loaded.incumbent_pid, 1234);
         assert_eq!(loaded.successor_pid, Some(5678));
+        assert_eq!(loaded.successor_start, Some(99));
         assert_eq!(loaded.handoff_id, original.handoff_id);
+        // 0.1.x reads a journal written now: the extra field is ignored.
+        let v1: StateJournalV1 =
+            postcard::from_bytes(&postcard::to_allocvec(&original).unwrap()).unwrap();
+        assert_eq!(v1.successor_pid, Some(5678));
+    }
+
+    /// A journal written by 0.1.x (no `successor_start`) still reads.
+    #[test]
+    fn a_version_one_journal_reads_without_a_start_id() {
+        #[derive(Serialize)]
+        struct V1 {
+            handoff_id: HandoffId,
+            phase: Phase,
+            incumbent_pid: u32,
+            successor_pid: Option<u32>,
+            started_at_unix_ms: u64,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.bin");
+        let id = HandoffId::new();
+        let bytes = postcard::to_allocvec(&V1 {
+            handoff_id: id,
+            phase: Phase::AwaitingReady,
+            incumbent_pid: 1,
+            successor_pid: Some(2),
+            started_at_unix_ms: 3,
+        })
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let j = StateJournal::read(&path).unwrap().unwrap();
+        assert_eq!(j.handoff_id, id);
+        assert_eq!(j.successor_pid, Some(2));
+        assert_eq!(j.successor_start, None);
     }
 
     #[test]

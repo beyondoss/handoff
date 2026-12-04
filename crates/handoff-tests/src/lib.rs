@@ -158,6 +158,7 @@ impl Fixture {
             deadline_ms: None,
             ready_delay_ms: None,
             stall: None,
+            acquire_wait: false,
         }
     }
 
@@ -375,6 +376,7 @@ pub struct SupervisorBuilder<'a> {
     deadline_ms: Option<u64>,
     ready_delay_ms: Option<u64>,
     stall: Option<(&'static str, Duration)>,
+    acquire_wait: bool,
 }
 
 impl SupervisorBuilder<'_> {
@@ -389,6 +391,13 @@ impl SupervisorBuilder<'_> {
     /// [`primitive_points`] constant prefixed `N_*`.
     pub fn crash_successor_at(mut self, point: &'static str) -> Self {
         self.crash_at_successor = Some(point);
+        self
+    }
+
+    /// The spawned successor waits for the flock (retries up to 30s) instead
+    /// of failing at once when it is held.
+    pub fn successor_waits_for_flock(mut self) -> Self {
+        self.acquire_wait = true;
         self
     }
 
@@ -465,6 +474,9 @@ impl SupervisorBuilder<'_> {
         if let Some((point, delay)) = self.stall {
             cmd.env("HANDOFF_STALL_AT", point)
                 .env("HANDOFF_STALL_MS", delay.as_millis().to_string());
+        }
+        if self.acquire_wait {
+            cmd.env("HANDOFF_ACQUIRE_WAIT", "1");
         }
 
         let mut child = cmd.spawn().expect("spawn test supervisor");

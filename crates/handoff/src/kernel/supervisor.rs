@@ -470,13 +470,23 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
 }
 
 /// Decisions of `resume_from_journal`.
+///
+/// A supervisor that died mid-handoff may have left N running: it can still
+/// become the incumbent, or take the flock when the next handoff's O releases
+/// it. So the restart settles the old handoff before the journal is cleared:
+/// it waits until an incumbent answers on the control socket (O finished its
+/// own recovery, or N took over), and if that is not N, N is an orphan that
+/// can no longer become the incumbent (whoever answered holds the flock, and N
+/// takes it only by being handed it), so it is reaped.
 pub mod resume {
     use super::*;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum Wait {
         Read,
-        Probe,
+        /// Probing the incumbent; carries the journaled successor pid.
+        Probe(Option<u32>),
+        Reap,
         Delete,
         Finished,
     }
@@ -484,9 +494,14 @@ pub mod resume {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     pub enum Event {
         /// The journal read: `None` when there is no journal (or none configured).
-        Journal(Option<(HandoffId, Phase)>),
+        Journal(Option<(HandoffId, Phase, Option<u32>)>),
         JournalReadFailed,
-        ProbeDone,
+        /// An incumbent answered on the control socket: the pid in its `Hello`.
+        Probed(u32),
+        /// Nobody answered within the settle bound.
+        ProbeTimedOut,
+        /// The successor is gone (or was never ours to signal).
+        Reaped,
         DeleteOk,
         DeleteFailed,
     }
@@ -495,9 +510,16 @@ pub mod resume {
     pub enum Action {
         /// Result-yielding: `Journal` or `JournalReadFailed`.
         ReadJournal,
-        /// Connect to O and drop the connection so its session-close path
-        /// runs. Best effort; yields `ProbeDone` either way.
+        /// Wait until an incumbent answers on the control socket: connect, read
+        /// the `Hello`, drop the connection (so whoever answered runs its
+        /// session-close recovery), retrying until the settle bound. Yields
+        /// `Probed` or `ProbeTimedOut`.
         ProbeIncumbent,
+        /// Kill and wait out the journaled successor, unless the journaled pid
+        /// is not the process that was spawned (a reused pid). Yields `Reaped`.
+        ReapSuccessor,
+        /// The incumbent did not settle: return the timeout, journal kept.
+        ReturnTimedOut,
         /// Result-yielding: `DeleteOk` or `DeleteFailed`.
         DeleteJournal,
         /// Return the journal that was read (`Ok(Some(..))`).
@@ -513,9 +535,19 @@ pub mod resume {
     pub fn step(w: Wait, ev: Event) -> (Wait, Vec<Action>) {
         match (w, ev) {
             (Wait::Read, Event::Journal(None)) => (Wait::Finished, vec![Action::ReturnNone]),
-            (Wait::Read, Event::Journal(Some(_))) => (Wait::Probe, vec![Action::ProbeIncumbent]),
+            (Wait::Read, Event::Journal(Some((_, _, successor)))) => {
+                (Wait::Probe(successor), vec![Action::ProbeIncumbent])
+            }
             (Wait::Read, Event::JournalReadFailed) => (Wait::Finished, vec![Action::ReturnErr]),
-            (Wait::Probe, Event::ProbeDone) => (Wait::Delete, vec![Action::DeleteJournal]),
+            // N is the incumbent: leave it. Anything else, N is an orphan.
+            (Wait::Probe(Some(n)), Event::Probed(owner)) if owner != n => {
+                (Wait::Reap, vec![Action::ReapSuccessor])
+            }
+            (Wait::Probe(_), Event::Probed(_)) => (Wait::Delete, vec![Action::DeleteJournal]),
+            (Wait::Probe(_), Event::ProbeTimedOut) => {
+                (Wait::Finished, vec![Action::ReturnTimedOut])
+            }
+            (Wait::Reap, Event::Reaped) => (Wait::Delete, vec![Action::DeleteJournal]),
             (Wait::Delete, Event::DeleteOk) => (Wait::Finished, vec![Action::ReturnJournal]),
             (Wait::Delete, Event::DeleteFailed) => (Wait::Finished, vec![Action::ReturnErr]),
             (w, e) => unreachable!("resume kernel: event {e:?} while in {w:?}"),

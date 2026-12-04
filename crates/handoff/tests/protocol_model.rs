@@ -11,7 +11,7 @@
 //! failure). Stale ids: no crash, one stale-id frame. Retry: at most one
 //! crash, one fault, an S restart and a second handoff. Timeouts are not
 //! faults: they are nondeterministic events enabled whenever a process is
-//! waiting. Unique states: main 7968, stale ids 10031, retry 34700 (the
+//! waiting. Unique states: main 9008, stale ids 13360, retry 29824 (the
 //! variants are smaller). The model is exhaustive within these bounds.
 //!
 //! # What is abstracted
@@ -23,35 +23,45 @@
 //! `NAcquire` (non-blocking flock acquire; failure exits N) then `NAnnounce`.
 //! A write to a closed peer either vanishes or fails with EPIPE, both
 //! allowed. Writing is `Cons::Serving`. A process whose kernel returns an
-//! error or `Exit` exits (the embedder propagates). Not modelled:
-//! `Incumbent::bind_after_ready` failing, `prepare_session_stream` rejects,
-//! `JournalClear` failing, partial frames, hook panics.
+//! error or `Exit` exits (the embedder propagates). The environment's answers
+//! to result-yielding actions are the model's: whether a flock is free, whether
+//! the control socket is a process's own and who listens on it, whether a
+//! child has exited, whether an incumbent answers a probe. The recovery wait
+//! and the settle wait are modelled by what enables their transitions (a
+//! waiting O or S has none until something changes). Not modelled:
+//! `bind_after_ready` and `Rebind` failing, `prepare_session_stream` rejects,
+//! `JournalClear` failing, partial frames, hook panics, pid reuse.
 //!
 //! # Transition table
 //!
-//! Each model action is a transition the production shell takes (file:line in
+//! Each model action is a transition the production shell takes (function in
 //! `crates/handoff/src`), and each shell action maps to one. The decision made
 //! at each is the kernel's, in `kernel/{incumbent,supervisor,successor}.rs`.
 //!
 //! | model action          | shell code it stands for                                        |
 //! |-----------------------|-----------------------------------------------------------------|
-//! | `SStart`              | `supervisor.rs:241` `perform_handoff` -> `sk::start`            |
-//! | `SConnectOk/Fail`     | `supervisor.rs:528` `Run::connect_o` (connect + Hello exchange) |
-//! | `SSpawnOk/Fail`       | `supervisor.rs:552` `Run::spawn_n` (socketpair + spawn)         |
-//! | `SHelloOk/Fail`       | `supervisor.rs:571` `Run::hello_n`; N: `role.rs:408` `handshake`, `role.rs:438` `wait_for_begin` |
-//! | `SExec{fail}`         | `supervisor.rs:718-:796` `Run::drive`: Journal, JournalBestEffort, JournalClear, SendPrepare, Send, SendBestEffort, KillChild, DisarmChild, Crash, Return |
-//! | `SRecv/SEof/STimeout` | `supervisor.rs:655` `Run::read_one`: `Recv` / `ReadFailed` / `Timeout` |
-//! | `SRestart`, `SResume` | `supervisor.rs:278` `resume_from_journal`, `:343` `probe_incumbent` |
-//! | `OAcceptGhost`        | `incumbent.rs:265` `serve` accept + `:333` `open_session` failing (abandoned connect, journal probe) |
-//! | `ORecv/OEof`          | `incumbent.rs:574` `read_event`: `Frame` / `Eof`                |
-//! | `OExec{fail}`         | `incumbent.rs:386` `Incumbent::drive`: Send (`:485`), SendHeartbeat, ReleaseLock (`:479`), CloseStream (`:527`), Exit (`:532`), Crash, SessionError, EndSession, NextSession |
-//! | `OHook{ok}`           | `incumbent.rs:406/:432/:454` CallDrain / CallSeal / CallResume  |
-//! | `OAcqOk/OAcqErr`      | `incumbent.rs:462` AcquireLock: `DataDirLock::acquire`, `:172` `acquire_with_short_retry` |
-//! | `NRecv/NEof`          | `role.rs:225` `drive`: `read_message` -> `Frame` / `ReadFailed` |
-//! | `NExec{fail}`         | `role.rs:218` `drive`: `write_frame` Send; Handshook, Begun, Announced; `:235` Fail |
-//! | `NAcquire`            | consumer's `DataDirLock::acquire` after `wait_for_begin` (`crates/handoff-tests/src/bin/primitive.rs:83`) |
-//! | `NAnnounce`           | `role.rs:498` `announce_ready` (via `:515` `announce_and_bind`) |
-//! | `NBind`               | `incumbent.rs:254` `Incumbent::bind_after_ready`                |
+//! | `SStart`              | `Supervisor::perform_handoff` -> `sk::start`                    |
+//! | `SConnectOk/Fail`     | `Run::connect_o` (connect, with `connect_incumbent`'s retry, + Hello exchange) |
+//! | `SSpawnOk/Fail`       | `Run::spawn_n` (socketpair + spawn)                             |
+//! | `SHelloOk/Fail`       | `Run::hello_n`; N: `Successor::handshake`, `HandshookSuccessor::wait_for_begin` |
+//! | `SExec{fail}`         | `Run::drive`: Journal, JournalBestEffort, JournalClear, SendPrepare, Send, SendBestEffort, KillChild, ForgetChild, ReleaseChild, DisarmChild, Crash, Return |
+//! | `SCheckChild`         | `Run::drive` CheckChild: `ChildGuard::has_exited` (`waitpid(WNOHANG)`) |
+//! | `SCheckPeer`          | `Run::drive` CheckPeer: `peer_gone` (non-blocking peek of O's stream) |
+//! | `SRecv/SEof/STimeout` | `Run::read_one`: `Recv` / `ReadFailed` / `Timeout`              |
+//! | `SRestart`, `SResume` | `Supervisor::resume_from_journal`, `settle_incumbent`, `reap_successor` |
+//! | `SResumeGaveUp`       | `settle_incumbent` reaching `SETTLE_TIMEOUT`                    |
+//! | `OAcceptGhost`        | `Incumbent::serve` accept + `open_session` failing (abandoned connect, journal probe) |
+//! | `ORecv/OEof`          | `read_event`: `Frame` / `Eof`                                   |
+//! | `OExec{fail}`         | `Incumbent::drive`: Send, SendBestEffort, SendHeartbeat, ReleaseLock, CloseStream, Exit, Crash, SessionError, EndSession, NextSession |
+//! | `OHook{ok}`           | `Incumbent::drive` CallDrain / CallSeal / CallResume            |
+//! | `OAcqOk/OAcqErr`      | AcquireLock: `DataDirLock::acquire`, and `recover_acquire` for the wait |
+//! | `OTakenOver`          | `recover_acquire` ending: a live process owns the control socket |
+//! | `ORebind`             | `Incumbent::drive` Rebind: `sock::bind_socket` over the path    |
+//! | `NRecv/NEof`          | `role.rs` `drive`: `read_message` -> `Frame` / `ReadFailed`     |
+//! | `NExec{fail}`         | `role.rs` `drive`: `write_frame` Send; Handshook, Begun, Announced; Fail |
+//! | `NAcquire`            | consumer's `DataDirLock::acquire` after `wait_for_begin` (`crates/handoff-tests/src/bin/primitive.rs`) |
+//! | `NAnnounce`           | `BegunSuccessor::announce_ready` (via `announce_and_bind`)       |
+//! | `NBind`               | `Incumbent::bind_after_ready`                                   |
 //! | `Crash`               | `_exit` at any instant (`crash_here!`, `crash.rs`, is a subset) |
 //! | `Inject`              | a frame with a foreign handoff id on a control socket           |
 
@@ -160,6 +170,9 @@ struct Sup {
     rk: Option<(sk::resume::Wait, Vec<sk::resume::Action>)>,
     reading: Option<sk::Peer>,
     restarted: bool,
+    /// `resume_from_journal` gave up waiting for an incumbent: S does not go
+    /// on to a new handoff.
+    gave_up: bool,
     /// Facts S has observed or done in the current handoff (for P8).
     facts: u8,
     /// S received `Ready` carrying the current id (for P4/P5).
@@ -262,6 +275,8 @@ enum Act {
     SResume {
         fail: bool,
     },
+    /// `resume_from_journal` stops waiting for an incumbent.
+    SResumeGaveUp,
     OAcceptGhost(usize),
     ORecv(usize),
     OEof(usize),
@@ -502,6 +517,25 @@ fn journal_fact(p: Phase) -> u8 {
 }
 
 impl Proto {
+    /// An incumbent is accepting on the control socket (so it answers a
+    /// probe with its `Hello`): whoever owns the path, alive, between
+    /// sessions.
+    fn accepting(w: &W) -> bool {
+        let o = w.sock_owner;
+        w.ps[o].alive
+            && w.ps[o]
+                .inc
+                .as_ref()
+                .is_some_and(|k| k.wait == ik::Wait::Idle)
+            && w.ps[o].iq.is_empty()
+    }
+
+    /// A live successor that has not bound the control socket yet: it may
+    /// still become the incumbent.
+    fn can_bind(w: &W) -> bool {
+        (0..MAX_PROCS).any(|p| w.ps[p].alive && w.ps[p].succ.is_some() && !w.ps[p].bound)
+    }
+
     fn serving(w: &W, p: usize) -> bool {
         w.ps[p].alive && w.ps[p].cons == Cons::Serving && w.flock == Some(p)
     }
@@ -521,6 +555,7 @@ impl Proto {
         if s.alive {
             if s.k.is_none() && s.rk.is_none() {
                 let can_start = w.started < self.max_handoffs
+                    && !s.gave_up
                     && (w.started == 0
                         || (self.retry
                             && (s.restarted || !matches!(s.outcome, Some(sk::Done::Committed)))));
@@ -540,7 +575,10 @@ impl Proto {
                         {
                             out.push(Act::SConnectOk);
                         }
-                        if !o.alive {
+                        // Nobody listens and nobody can: fail. (If a successor
+                        // could still bind, the connect retries; its window
+                        // running out is a timeout, below.)
+                        if !o.alive && !Proto::can_bind(w) {
                             out.push(Act::SConnectFail { ghost: false });
                         }
                     }
@@ -594,7 +632,8 @@ impl Proto {
                 }
             }
             if let Some((_, q)) = &s.rk
-                && !q.is_empty()
+                && let Some(head) = q.first()
+                && (*head != sk::resume::Action::ProbeIncumbent || Proto::accepting(w))
             {
                 out.push(Act::SResume { fail: false });
             }
@@ -627,15 +666,22 @@ impl Proto {
                         ik::Action::CallDrain { .. }
                         | ik::Action::CallSeal
                         | ik::Action::CallResume => out.push(Act::OHook { p, ok: true }),
-                        ik::Action::AcquireLock { retry } => {
+                        ik::Action::AcquireLock { retry: false } => {
                             if w.flock.is_none() {
                                 out.push(Act::OAcqOk(p));
-                            } else if !retry {
+                            } else {
                                 out.push(Act::OAcqErr(p));
-                            } else if w.sock_owner != p {
-                                // The recovery wait: the holder owns the
-                                // control socket. Otherwise O keeps waiting.
+                            }
+                        }
+                        ik::Action::AcquireLock { retry: true } => {
+                            // The recovery wait: a control socket that is not
+                            // O's and belongs to a live process is the
+                            // incumbent's; otherwise the flock is acquired
+                            // when it is free, and O keeps waiting when not.
+                            if w.sock_owner != p && w.ps[w.sock_owner].alive {
                                 out.push(Act::OTakenOver(p));
+                            } else if w.flock.is_none() {
+                                out.push(Act::OAcqOk(p));
                             }
                         }
                         ik::Action::Rebind => out.push(Act::ORebind(p)),
@@ -706,12 +752,20 @@ impl Proto {
     fn timeout_acts(&self, w: &W, out: &mut Vec<Act>) {
         let s = &w.s;
         if s.alive
+            && matches!(&s.rk, Some((_, q)) if q.first() == Some(&sk::resume::Action::ProbeIncumbent))
+            && !Proto::accepting(w)
+        {
+            out.push(Act::SResumeGaveUp);
+        }
+        if s.alive
             && let Some(head) = s.q.first()
         {
             match head {
                 sk::Action::ConnectO => {
                     if w.ps[w.sock_owner].alive {
                         out.push(Act::SConnectFail { ghost: true });
+                    } else if Proto::can_bind(w) {
+                        out.push(Act::SConnectFail { ghost: false });
                     }
                 }
                 sk::Action::HelloN => {
@@ -758,6 +812,7 @@ impl Model for Proto {
                 rk: None,
                 reading: None,
                 restarted: false,
+                gave_up: false,
                 facts: 0,
                 got_ready: false,
                 outcome: None,
@@ -1047,6 +1102,7 @@ impl Model for Proto {
             Act::SRestart => {
                 w.s.alive = true;
                 w.s.restarted = true;
+                w.s.gave_up = false;
                 w.s.k = None;
                 w.s.q.clear();
                 let (rw, rq) = sk::resume::start();
@@ -1064,15 +1120,28 @@ impl Model for Proto {
                         if fail {
                             Some(r::Event::JournalReadFailed)
                         } else {
-                            Some(r::Event::Journal(w.disk.map(|p| (hid(w.started), p))))
+                            Some(r::Event::Journal(
+                                w.disk.map(|p| (hid(w.started), p, Some(w.n_idx as u32))),
+                            ))
                         }
                     }
                     r::Action::ProbeIncumbent => {
+                        // Enabled only while an incumbent is accepting: the
+                        // connection reaches whoever owns the control socket.
                         let o = w.sock_owner;
-                        if w.ps[o].alive {
-                            w.ps[o].ghosts = (w.ps[o].ghosts + 1).min(2);
+                        debug_assert!(Proto::accepting(&w));
+                        w.ps[o].ghosts = (w.ps[o].ghosts + 1).min(2);
+                        Some(r::Event::Probed(o as u32))
+                    }
+                    r::Action::ReapSuccessor => {
+                        // Called only once an incumbent other than N
+                        // answered: N holds nothing and cannot take over.
+                        let n = w.n_idx;
+                        debug_assert!(w.sock_owner != n);
+                        if w.ps[n].alive {
+                            kill(&mut w, n);
                         }
-                        Some(r::Event::ProbeDone)
+                        Some(r::Event::Reaped)
                     }
                     r::Action::DeleteJournal => {
                         if fail {
@@ -1082,7 +1151,10 @@ impl Model for Proto {
                             Some(r::Event::DeleteOk)
                         }
                     }
-                    r::Action::ReturnJournal | r::Action::ReturnNone | r::Action::ReturnErr => None,
+                    r::Action::ReturnJournal
+                    | r::Action::ReturnNone
+                    | r::Action::ReturnErr
+                    | r::Action::ReturnTimedOut => None,
                 };
                 match ev {
                     Some(ev) => {
@@ -1094,6 +1166,11 @@ impl Model for Proto {
                         w.s.rk = if rq.is_empty() { None } else { Some((rw, rq)) };
                     }
                 }
+            }
+            Act::SResumeGaveUp => {
+                let (rw, _) = w.s.rk.take().expect("rk");
+                let (_, _) = sk::resume::step(rw, sk::resume::Event::ProbeTimedOut);
+                w.s.gave_up = true;
             }
             Act::OAcceptGhost(p) => {
                 w.ps[p].ghosts -= 1;
@@ -1843,14 +1920,11 @@ fn model_retry_after_restart() {
             fair_timeouts: true,
             ..main_cfg()
         },
-        &[
-            // S restarted, its first handoff's N (alive, orphaned) takes the
-            // flock when the second handoff's O releases it.
-            "L3 retry-completes",
-        ],
+        &[],
         &[
             "reach: aborted after SealFailed",
             "reach: aborted after Begin, O resumed",
+            "reach: aborted, O's resume hook failed",
             "reach: aborted, S reports O's failed resume",
         ],
     );
@@ -1914,23 +1988,12 @@ fn probe_configs() {
         "retry",
         Proto {
             max_crashes: 1,
-            max_faults: 0,
+            max_faults: 1,
             max_handoffs: 2,
             restart: true,
             retry: true,
-            ..fair
-        },
-    );
-    probe(
-        "retry-slow-restart",
-        Proto {
-            max_crashes: 1,
-            max_faults: 0,
-            max_handoffs: 2,
-            restart: true,
-            retry: true,
-            slow_restart: true,
-            ..infallible.clone()
+            fair_timeouts: true,
+            ..main_cfg()
         },
     );
     probe(

@@ -269,15 +269,23 @@ impl Incumbent {
     /// The recovery wait after losing S while sealed (see
     /// [`ik::Action::AcquireLock`]): take the flock when it is free, stop when
     /// a successor owns the control socket.
+    ///
+    /// A control socket that belongs to a live process is the incumbent's,
+    /// whatever the flock says: between handoffs it has released the flock to
+    /// seal. Only a control socket nobody listens on (its owner died) leaves O
+    /// the incumbent.
     fn recover_acquire(&mut self) -> std::result::Result<ik::Event, Error> {
         loop {
+            // Checked before the acquire: grabbing the flock even for a moment
+            // would fail the successor of the next handoff, which acquires it
+            // without waiting.
+            if self.superseded() && UnixStream::connect(&self.socket_path).is_ok() {
+                return Ok(ik::Event::TakenOver);
+            }
             match DataDirLock::acquire(&self.data_dir) {
                 Ok(lock) => {
                     self.lock = Some(lock);
                     return Ok(ik::Event::AcquireOk);
-                }
-                Err(Error::LockHeld { .. }) if self.superseded() => {
-                    return Ok(ik::Event::TakenOver);
                 }
                 Err(Error::LockHeld { .. }) => thread::sleep(RECOVER_POLL),
                 Err(e) => return Err(e),
@@ -535,7 +543,7 @@ impl Incumbent {
                 ik::Action::ReleaseLock => {
                     // N acquires it next; we keep serving reads until Commit.
                     self.lock.take();
-                    tracing::info!(target: events::SEAL_COMPLETE, "seal complete; flock released");
+                    tracing::info!(target: events::SEAL_COMPLETE, "flock released");
                     None
                 }
                 ik::Action::Send(msg) => {

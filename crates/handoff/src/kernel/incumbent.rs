@@ -175,10 +175,13 @@ pub enum Action {
     /// With `retry`, a held flock is waited for, as long as it takes: the
     /// holder is a successor that took it after `SealComplete` and is either
     /// still initializing (it will own the control socket, or die and free
-    /// the flock) or already the incumbent. The wait ends with `AcquireOk`
-    /// when the flock is free, `TakenOver` when the control socket path is no
-    /// longer this process's (the holder is the incumbent), or `AcquireErr`
-    /// if the acquire itself fails.
+    /// the flock) or already the incumbent. The wait ends with `TakenOver` as
+    /// soon as the control socket path is no longer this process's and a live
+    /// process listens on it: that process is the incumbent (and, between
+    /// handoffs, has released the flock to seal, so a free flock is not this
+    /// process's to take); with `AcquireOk` when the flock is free and there
+    /// is no such owner (the successor that bound the path died); or with
+    /// `AcquireErr` if the acquire itself fails.
     AcquireLock { retry: bool },
     /// Bind a fresh control socket at the configured path, replacing whatever
     /// is there, and serve on it from now on. Result-yielding: `RebindOk` or
@@ -459,6 +462,9 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
         (Wait::CleanupResume(o), Event::ResumeOk) => close(&mut s, &mut a, o),
         (Wait::CleanupResume(_), Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
+        // The flock is free but a live process owns the control socket: it is
+        // the incumbent, between handoffs (it released the flock to seal). It
+        // is not O's to take.
         (Wait::RecoverAcquire, Event::AcquireOk) => {
             s.lock = true;
             a.push(Action::Rebind);

@@ -85,25 +85,38 @@ Abort trigger (any phase)
         │
         ├─ N crashes before Ready ──► kernel releases N's flock FD
         │                             S sends ResumeAfterAbort → O
-        │                             O re-acquires flock, calls resume_after_abort
+        │                             O re-acquires flock, republishes its control
+        │                             socket, calls resume_after_abort, answers Resumed
         │
-        ├─ N doesn't send Ready before deadline_ms
-        │         S sends Abort → N (SIGTERM → SIGKILL)
-        │         S sends ResumeAfterAbort → O
-        │         O re-acquires flock, calls resume_after_abort
+        ├─ N doesn't send Ready before deadline_ms (and O is still connected)
+        │         S sends Abort → N, kills + reaps it
+        │         S sends ResumeAfterAbort → O; O resumes and answers Resumed
+        │         (if O is gone S leaves N running instead: see "Why S leaves N alone")
+        │
+        ├─ N exited after writing Ready (S checks the child before it commits)
+        │         S sends ResumeAfterAbort → O (nothing to kill)
         │
         ├─ O sends SealFailed (flock still held by O)
         │         S sends Abort → N (kill + reap)
         │         O calls resume_after_abort immediately (re-opens writer)
         │         Returns HandoffOutcome{committed:false}
         │
+        ├─ O's resume_after_abort fails (any path)
+        │         O answers ResumeFailed (version 2) and exits: serve returns
+        │         Error::ResumeFailed. S returns Error::ResumeFailed.
+        │
         └─ S crashes during handoff
-                  N exits when its socketpair end closes (EOF)
+                  N reads EOF (before Begin: exits) or fails its Ready write
+                  (after Begin: S can no longer abort, so N, which holds the
+                  flock, takes over)
                   O observes EOF on control socket:
-                    if sealed → re-acquire flock + call resume_after_abort
+                    if sealed → wait for the flock while a successor holds it;
+                      exit when a live process owns the control socket; if the
+                      flock frees, take it, republish the socket, resume
                     if only drained → call resume_after_abort (flock still held)
                   S on restart → resume_from_journal():
-                    verifies O is reachable; clears journal file
+                    waits until an incumbent answers, kills the journaled
+                    successor unless it is that incumbent, clears the journal
 
 ChildGuard (Rust RAII) ──► kills + reaps N on any early return from
                             perform_handoff; disarmed on Ready recv,
@@ -188,11 +201,24 @@ Frame size is capped at 1 MiB (`MAX_FRAME_BYTES`) to bound allocation on the rea
 
 ### Protocol negotiation
 
-Both sides announce `proto_min`/`proto_max` in `Hello`. `negotiate_version()` picks the highest version in the intersection. If ranges are disjoint, returns `Error::VersionMismatch` and the connection is closed before any handoff begins. Currently only version 1 exists (`PROTO_MIN == PROTO_MAX == 1`).
+Both sides announce `proto_min`/`proto_max` in `Hello`. `negotiate_version()` picks the highest version in the intersection. If ranges are disjoint, returns `Error::VersionMismatch` and the connection is closed before any handoff begins. `PROTO_MIN` is 1 and `PROTO_MAX` is 2.
+
+| Version | Adds | Behaviour on a link that negotiated less |
+|---------|------|------------------------------------------|
+| 1 | the protocol of 0.1.x | |
+| 2 | `Resumed` / `ResumeFailed`, O's answer to `ResumeAfterAbort` and `Abort` | On a version-1 link O sends neither and S does not wait for one: `abort_after_begin` ends with `Aborted` as before. A 0.1.x peer never sees a frame it cannot decode. |
+
+Everything else in this release (O's recovery wait, `Rebind`, N taking over when its `Ready` write fails, S's `CheckChild` / `CheckPeer`, the settle-and-reap in `resume_from_journal`, a failed resume ending O) changes what a process does, not what it sends, so it needs no version: it holds against a 0.1.x peer to the extent that peer cooperates. Mixed fleets that matter: a new S handing off from a 0.1.4 incumbent and a 0.1.4 S driving a new incumbent both negotiate version 1 (`model_one_handoff_version_one_links` runs the new kernels on version-1 links). New messages are appended to the `Message` enum, so existing discriminants do not move.
 
 ### Journal (crash recovery)
 
-After each acknowledged protocol step, S writes a `StateJournal` to disk atomically (write `.bin.tmp` → rename). On restart, `resume_from_journal()` reads the file, verifies O is reachable (opens control socket, reads one frame, drops), then deletes the journal. The incumbent auto-recovers from disconnect in all phases; the journal gives S enough context to log what happened and start clean.
+After each acknowledged protocol step, S writes a `StateJournal` to disk atomically (write `.bin.tmp` → rename). On restart, `resume_from_journal()` settles the old handoff, then deletes the journal:
+
+1. It waits (up to `SETTLE_TIMEOUT`, 60 s; `Error::Timeout` and the journal kept if it runs out) until an incumbent answers on the control socket: each attempt connects, reads the `Hello` and drops the connection, so an incumbent that lost its supervisor runs its own recovery. An incumbent that is still recovering (waiting for the flock, or a successor still initializing) does not accept, so S waits; the one that answers holds the flock.
+2. If the `Hello`'s pid is the journaled successor, the successor took over: nothing to do.
+3. Otherwise the successor is an orphan. It holds nothing and cannot take over by itself (it can only be handed the flock), but it could take the flock the next handoff's incumbent releases, so it is killed. The kill is guarded by identity, not by pid: the journal records the successor's start id (`process::start_id`: `/proc/<pid>/stat` start time on Linux, `proc_pidinfo` on macOS) and S signals the pid only while that start id still matches, so a reused pid is never signalled. Where no start id is available (other Unixes, or a 0.1.x journal, which has none) nothing is killed.
+
+Journal writes use `postcard` serialization; the rename makes each write crash-safe on POSIX filesystems. `StateJournal` gained `successor_start` at the end; a 0.1.x journal still reads (the missing field is `None`) and 0.1.x ignores the extra field.
 
 Journal writes use `postcard` serialization; the rename makes each write crash-safe on POSIX filesystems.
 
@@ -216,6 +242,8 @@ See `lock.rs:acquire_or_break_stale()`.
 Every protocol decision is a pure function `step(state, event) -> (state, Vec<Action>)` in `crates/handoff/src/kernel/`: the incumbent's session loop and `serve` recovery, the supervisor's phases and `resume_from_journal`, and the successor's handshake, `wait_for_begin` and `announce_ready`. The shells (`incumbent.rs`, `supervisor.rs`, `role.rs`) own sockets, the child process, the journal file, heartbeat threads and every timeout. They turn what happened into an `Event`, call `step`, and execute every returned `Action`; there is no branch in a shell that the kernel lacks (a best-effort action is the kernel's decision that its failure does not matter).
 
 Batch rules, shared by the three kernels: the actions of one step run in order; a succeeding action without a payload lets the batch continue; a failing action produces its failure event and discards the rest of the batch (what `?` did before the extraction); a result-yielding action (hook call, read, connect, flock acquire) is last in its batch and produces exactly one event. Crash-injection points are kernel actions (`Action::Crash`), so their order relative to the other actions is the kernel's.
+
+Result-yielding actions added with the fixes: `Rebind` and the retrying `AcquireLock` (incumbent), `CheckChild` and `CheckPeer` (supervisor), and `ProbeIncumbent` / `ReapSuccessor` in `resume`. What the environment answers them with (the flock is free, the socket is ours, a process listens on it) is the model's world; what to do about it is the kernel's.
 
 Two shapes the kernels make explicit that the old inline code left implicit: the incumbent's cleanup `resume_after_abort` and the flock re-acquire after a session error are `serve`-level decisions taken after `EndSession`, and the supervisor's `ChildGuard` kill is an action (`KillChild`) before every error return; the guard's `Drop` only covers a panic.
 
@@ -245,10 +273,15 @@ Idle ──start──► Negotiating ──drain ack──► Draining ──se
 | `Sealing` | `SealFailed` recv | `Idle` | Kills N; returns `HandoffOutcome{committed:false}` |
 | `Sealing` | timeout | `Aborting` | Kills N; journal cleared |
 | `Sealing` | `Begin` sent | `AwaitingReady` | Waits for N's `Ready` |
-| `AwaitingReady` | `Ready` recv | `Committed` | Disarms `ChildGuard`; sends `Commit` (best-effort) to O; N is now authoritative regardless of Commit outcome |
-| `AwaitingReady` | timeout / N error | `ResumingAfterAbort` | Kills N; sends `ResumeAfterAbort` to O |
+| `AwaitingReady` | `Ready` recv, N alive (`CheckChild`) | `Committed` | Disarms `ChildGuard`; sends `Commit` (best-effort) to O; N is now authoritative regardless of Commit outcome |
+| `AwaitingReady` | `Ready` recv, N already exited | `ResumingAfterAbort` | Nothing to kill; sends `ResumeAfterAbort` to O |
+| `AwaitingReady` | timeout, O still connected (`CheckPeer`) | `ResumingAfterAbort` | Kills N; sends `ResumeAfterAbort` to O |
+| `AwaitingReady` | timeout, O gone | `Idle` | Releases N (it is left to take over alone, reaped by a thread); returns `Error::Timeout`; journal kept |
+| `AwaitingReady` | N error / EOF | `ResumingAfterAbort` | Kills N; sends `ResumeAfterAbort` to O |
 | `Committed` | journal cleared | `Idle` | Returns `HandoffOutcome{committed:true, child:N}` |
-| `ResumingAfterAbort` | journal cleared | `Idle` | Returns `HandoffOutcome{committed:false}` |
+| `ResumingAfterAbort` | `Resumed` recv (version 2) | `Idle` | Journal cleared; returns `HandoffOutcome{committed:false}` |
+| `ResumingAfterAbort` | `ResumeFailed` recv | `Idle` | Journal cleared; returns `Error::ResumeFailed` |
+| `ResumingAfterAbort` | version-1 link | `Idle` | Journal cleared at once; returns `HandoffOutcome{committed:false}` (0.1.x never answers) |
 
 ### Incumbent session state machine (O-side, per supervisor connection)
 
@@ -272,10 +305,11 @@ Idle ──HelloAck──► Active
 | `Drained` | `SealRequest` | `Sealed` | Calls `drainable.seal()`; drops `DataDirLock`; sends `SealComplete` |
 | `Drained` | `SealRequest` (seal fails) | `Active` | Calls `resume_after_abort()`; sends `SealFailed`; resets `active=None` |
 | `Sealed` | `Commit` | — | Returns `SessionOutcome::Committed`; `serve()` returns `Ok(())` |
-| `Sealed` | `ResumeAfterAbort` | `Active` | Calls `resume_after_abort()`; re-acquires `DataDirLock` |
-| `Sealed` | EOF (S crash) | `Active` | Re-acquires `DataDirLock`; calls `resume_after_abort()` |
+| `Sealed` | `ResumeAfterAbort` | `Active` | Re-acquires `DataDirLock`, republishes the control socket (`Rebind`), calls `resume_after_abort()`; sends `Resumed` (version 2) |
+| `Sealed` | EOF (S crash) | recovery | Waits for the flock while a successor holds it; a live process on the control socket is the incumbent and O exits (`serve` returns `Ok`); a free flock with no such owner is taken, the socket republished, `resume_after_abort()` called |
 | `Drained` | EOF (S crash) | `Active` | Calls `resume_after_abort()` (flock never released) |
-| Any | `Abort` | `Active` | Conditionally calls `resume_after_abort()` + re-acquire flock if sealed |
+| Any | `Abort` | `Active` | Conditionally calls `resume_after_abort()` + re-acquire and rebind if sealed; sends `Resumed` (version 2) |
+| any resume | `resume_after_abort()` fails | — | Sends `ResumeFailed` (version 2) and exits: `serve` returns `Error::ResumeFailed` |
 
 ## Why It Behaves This Way
 
@@ -320,9 +354,39 @@ The seal-wait loop additionally skips `SealProgress` frames so a consumer with a
 
 The default budgets (`deadline = 300s`, `drain_grace = 60s`) are generous. Tuning guidance: set `deadline` to `p99(drain) + p99(seal) + 30s` for your workload. The library does not interrupt long-but-progressing hooks; it does abort once the wall-clock cap is exceeded.
 
-### Flock re-acquire on session error (2 s retry)
+### Recovery after losing S while sealed (no timeout)
 
-When O's `serve()` loop catches a session error and the data-dir flock is not held (i.e. seal completed before the error), it retries `DataDirLock::acquire()` with a 25 ms poll interval for up to 2 s before propagating failure. This covers the race where N acquired the flock after `SealComplete`, then failed before announcing `Ready` — N is still alive just long enough for its flock FD to be in-flight. A fresh acquire after N exits is guaranteed to succeed. If the flock remains held after 2 s, the holder is a legitimate new incumbent and O returns an error, causing the process to exit. See `incumbent.rs:acquire_with_short_retry`.
+When S disappears after `SealComplete`, O has released the flock, so a successor may hold it and be anywhere between "has not started" and "has bound the control socket". O used to retry the flock for 2 s and then exit. If the successor was still initializing, O left while N went on to fail its `Ready` write (S is gone) and exit too: neither served (L1). O now waits for as long as the flock is held (`recover_acquire`, polling every 25 ms). Three things end the wait:
+
+- the flock frees (the successor died): O takes it, **republishes its own control socket** (`Rebind`) and resumes. The path may point at a socket the dead successor bound, and O's own binding was replaced by it, so a fresh bind is the only way the next handoff can reach O;
+- the control socket path no longer names the file O bound **and a live process listens on it**: that process is the incumbent, and O exits (`serve` returns `Ok`). The test is made before the acquire and also when the flock is free, because an incumbent between handoffs has released the flock to seal: if a stale O grabbed it, even for a moment, the next successor (which acquires without waiting) would fail (L3);
+- the acquire itself fails (an I/O error): `serve` returns it.
+
+A successor that can neither bind nor die (a hung init) keeps O waiting. That is deliberate: O cannot tell it from a slow one, and resuming with the flock held elsewhere would be two writers.
+
+### Why N takes over when its `Ready` write fails
+
+After `Begin`, N holds the flock. If writing `Ready` fails, S is gone, and a supervisor that is gone cannot abort. Exiting there (what N did) can leave neither process serving; staying makes N the incumbent. So `announce_ready` returns `Ok` (the kernel's `Announced { supervisor_gone: true }`), `announce_and_bind` binds, and O, waiting for the flock, sees the control socket change hands and exits.
+
+### Why S checks N before it commits
+
+N can die between writing `Ready` and S reading it; the `Ready` is still in the socket buffer. Committing it makes O exit and leaves nothing serving. After `Ready`, S asks `waitpid(WNOHANG)` whether N has exited (`CheckChild`) and, if so, aborts and tells O to resume (there is nothing to kill: `ForgetChild`). A probe error counts as "alive". N dying after the check is a crash after S's decision, which no protocol can prevent.
+
+### Why S leaves N alone when the `Ready` wait times out and O is gone
+
+Aborting rolls back to O. If O's connection is closed (`CheckPeer`), O cannot resume and killing N destroys the only process that can still become the incumbent. S releases N (`ReleaseChild`), returns `Error::Timeout`, and keeps the journal; N's `Ready` write then fails and N takes over. A reaper thread waits on the child so it never lingers as a zombie of the long-lived supervisor.
+
+### Why a failed resume is terminal
+
+`resume_after_abort` failing leaves the consumer's writer state unknown. O used to end the session, call the hook a second time from the cleanup, and keep accepting. Now any failed resume ends O (fail closed): it tells S (`ResumeFailed`, version 2) and `serve` returns `Error::ResumeFailed`; the hook runs at most once per abort (P9). The process exits and its supervisor restarts it from the data on disk.
+
+### Why `resume_from_journal` waits before it kills
+
+`resume_from_journal` kills only the successor, and only after an incumbent other than N answered. At that point O (or whoever answered) holds the flock, and N holds nothing, so killing N cannot take the incumbent with it, and not killing it would let it grab the flock the next handoff's incumbent releases (L3). Before an incumbent answers nothing is killed: a successor that is about to take over must be left alone, and a successor that is hung leaves the supervisor waiting until `SETTLE_TIMEOUT`.
+
+### Why a handoff retries a refused connect
+
+A successor that committed binds the control socket just after the prior incumbent exits. A handoff (or a supervisor restart) in that gap would find nobody listening, so `connect_incumbent` retries a refusal for 2 s. Other errors fail at once.
 
 ## Trust Boundaries
 
@@ -398,11 +462,13 @@ The socket path alone is not treated as the boundary, though. Filesystem permiss
 
 | Failure | What Actually Happens | Recovery |
 |---------|----------------------|----------|
-| N crashes before `Ready` | Socketpair EOF; `ChildGuard` kills + reaps N; S sends `ResumeAfterAbort` to O | O re-acquires flock, calls `resume_after_abort()`, keeps serving |
-| N doesn't send `Ready` before `deadline_ms` | `read_until` times out; S sends `Abort` to N, kills it; sends `ResumeAfterAbort` to O | Same as above |
+| N crashes before `Ready` | Socketpair EOF; `ChildGuard` kills + reaps N; S sends `ResumeAfterAbort` to O | O re-acquires flock, republishes its control socket, calls `resume_after_abort()`, answers `Resumed`, keeps serving |
+| N exits after writing `Ready`, before S reads it | S's `CheckChild` finds it exited; S sends `ResumeAfterAbort` to O | Same as above |
+| N doesn't send `Ready` before `deadline_ms` | `read_until` times out; S sends `Abort` to N, kills it; sends `ResumeAfterAbort` to O | Same as above. If O is gone, S leaves N running and returns `Error::Timeout` |
+| O's `resume_after_abort()` fails | O answers `ResumeFailed` and exits | S returns `Error::ResumeFailed` (not `committed: false`); the process is restarted |
 | O's `seal()` returns error | O sends `SealFailed`; O immediately calls `resume_after_abort()` (flock never released); S kills N | O stays incumbent; `HandoffOutcome{committed:false}` returned; retry is safe |
 | O crashes after `SealComplete` (Commit write fails) | `ChildGuard` already disarmed at `Ready` recv; Commit write error is logged, not propagated; N holds flock, is the new incumbent | `HandoffOutcome{committed:true, child:N}` returned; O is dead |
-| S crashes during handoff (any phase) | N exits on socketpair EOF; O observes EOF and self-recovers based on phase | If sealed: O re-acquires flock + resumes (2 s retry loop). If drained: O resumes. Journal cleared on S restart |
+| S crashes during handoff (any phase) | Before `Begin`, N exits on socketpair EOF; after it, N's `Ready` write fails and N takes over. O observes EOF and self-recovers based on phase | If sealed: O waits for the flock while a successor holds it, exits when a live process owns the control socket, otherwise takes the flock, republishes the socket and resumes. If drained: O resumes. On S restart `resume_from_journal` waits for an incumbent, kills the journaled successor unless it is that incumbent, and clears the journal |
 | Concurrent `perform_handoff` calls | Second caller gets `Error::HandoffInProgress` immediately from `try_lock` | Caller serializes retries; no protocol message sent to O or N |
 | Second `PrepareHandoff` with different `handoff_id` | O returns `Error::HandoffInProgress`; session closes | S observes disconnect; must start fresh session |
 | Frame > 1 MiB received | `Error::FrameTooLarge`; connection closed | Peer has a bug; reconnect |
@@ -556,7 +622,7 @@ The numbered list is the original statement of the invariants; the table below i
 | P1 | single-writer: at most one live process is writing, and every writer holds the flock | model `P1 single-writer` (all configs); integration `happy_path`, `crash_matrix` | holds |
 | P2 | seal-before-release: O releases the flock only after `seal` returned Ok | model `P2 seal-before-release`; integration `abort_seal_failed` | holds |
 | P3 | successor-writes-under-lock: N is writing only while it holds the flock | model `P3 successor-writes-under-lock` (the consumer's acquire-then-write is the model's, so only an O that resumes without the lock turns it red, in the retry config) | holds |
-| P4 | commit-implies-ready: S sends `Commit` / disarms `ChildGuard` only after `Ready` with the same id | model `P4 commit-implies-ready`; integration `crash_matrix::supervisor_crashes_after_ready_recv_n_takes_over` | holds |
+| P4 | commit-implies-ready: S sends `Commit` / disarms `ChildGuard` only after `Ready` with the same id (`ReleaseChild`, used when O is gone and S gives up on `Ready`, is not a disarm-to-commit: N is left to take over, nothing is committed) | model `P4 commit-implies-ready`; integration `crash_matrix::supervisor_crashes_after_ready_recv_n_takes_over` | holds |
 | P5 | no-orphan-kill: after S received `Ready`, nothing kills N | model `P5 no-orphan-kill`; integration `wire_race::ready_in_flight_past_deadline_*` | holds |
 | P6 | committed-is-terminal: O never resumes writing after receiving `Commit` | model `P6 committed-is-terminal`; integration `crash_matrix::incumbent_crashes_after_commit_recv` | holds |
 | P7 | id-fencing: a frame with a foreign handoff id does not have its own effect | model `P7 id-fencing` (stale-id config); integration `protocol_violations`, `concurrent_handoff`, `successor_wire` | holds (N's `Abort` was the one frame that ignored the id; it now fails N with a protocol error, like a `Begin` with a foreign id) |
@@ -568,12 +634,14 @@ The numbered list is the original statement of the invariants; the table below i
 
 | # | Property | Checked by | Status |
 |---|----------|------------|--------|
-| L1 | after any single crash (no other fault) the number serving at quiescence is: S crashed, 1; N crashed before S received its `Ready` (before writing it, or written but unread), 1 (O resumes); O crashed after S received `SealComplete`, 1 (N must take over). At most 1 where the victim was the sole owner: N after S received `Ready`, O before S received `SealComplete`, anything after S reported | model `L1 single-crash-converges`; integration `crash_matrix` (`supervisor_crashes_after_begin_with_slow_successor_converges`, `supervisor_crashes_after_begin_sent_converges`, ...), `recovery` | holds. O's recovery after losing S while sealed waits for the flock for as long as a successor holds it (no 2s window), and exits only when the control socket path is no longer its own (`TakenOver`: the holder owns the socket); if the holder dies the flock frees and O resumes. N takes over when its `Ready` write fails (S is gone: it cannot abort, and N holds the flock) instead of exiting. A `Ready` timeout with O gone releases N instead of killing it (`CheckPeer`, `ReleaseChild`) |
+| L1 | after any single crash (no other fault) the number serving at quiescence is: S crashed, 1; N crashed before S received its `Ready` (before writing it, or written but unread), 1 (O resumes); O crashed after S received `SealComplete`, 1 (N must take over). At most 1 where the victim was the sole owner: N after S received `Ready`, O before S received `SealComplete`, anything after S reported | model `L1 single-crash-converges`; integration `crash_matrix` (`supervisor_crashes_after_begin_with_slow_successor_converges`, `supervisor_crashes_after_begin_sent_converges`, ...), `recovery` | holds. O's recovery after losing S while sealed waits for the flock for as long as a successor holds it (no 2s window), and exits only when a live process owns the control socket (`TakenOver`); if the holder dies the flock frees and O resumes. N takes over when its `Ready` write fails (S is gone: it cannot abort, and N holds the flock) instead of exiting. A `Ready` timeout with O gone releases N instead of killing it (`CheckPeer`, `ReleaseChild`) |
 | L2 | an aborted handoff (no crash, resume hook not failing) leaves O serving and holding the flock, no live N, the journal clear | model `L2 abort-restores`; integration `abort_pre_ready`, `abort_seal_failed`, `incumbent_seal_failure_keeps_o_alive` | holds |
 | L2b | the same, and O's control socket is the one bound (a retry can reach O) | model `L2b abort-restores-control-socket`; integration `recovery::resume_after_abort_republishes_the_control_socket` | holds: after a post-seal resume O binds a fresh control socket at the path (`Rebind`, after the flock and before `resume_after_abort`), so a successor that rebound the path and was then killed leaves nothing behind. This is what makes N's early rebind (right after `Ready`) safe, on every protocol version |
-| L3 | after S restart and `resume_from_journal`, a new handoff completes | model `L3 retry-completes` | **red** unless S restarts only after O's 2s recovery window with every process settled (`model_retry_slow_restart` holds under that, plus prompt successors and no spurious timers). Counterexamples: the crashed handoff's N is alive and orphaned (`resume_from_journal` never kills `successor_pid`) and takes the flock when the second handoff's O releases it; or O is still inside its 2s re-acquire window and takes the flock N1 releases |
+| L3 | after S restart and `resume_from_journal`, a new handoff completes (judged with timers firing only when nothing else can progress: a spurious timeout aborts any handoff) | model `L3 retry-completes`; integration `crash_matrix::restarted_supervisor_reaps_the_orphaned_successor`, `recovery::recovery_does_not_take_a_flock_the_incumbent_released_to_seal` | holds. The restart settles the old handoff: it waits for an incumbent to answer and kills the journaled successor unless it is that incumbent, so an orphaned successor cannot take the flock the next handoff's O releases; a stale O in recovery exits instead of taking a flock the incumbent released to seal; a handoff retries a refused connect for 2 s (a committed successor binds just after O exits) |
 
-Bound: one handoff, at most two crashes and two faults (hook Err, journal failure, spawn failure); retry configuration: one crash, one fault, an S restart and a second handoff; stale-id configuration: one foreign-id frame. Unique states: 8353 / 34786 / 10031. Timeouts are free nondeterministic events. Not modelled: heartbeat frames, `bind_after_ready` failing, `JournalClear` failing, partial frames, hook panics. A model counterexample is recorded as an expected red in the test (`KNOWN_MAIN` etc.); fixing the code flips that test, and the property stays as written.
+Bound: one handoff, at most two crashes and two faults (hook Err, journal failure, spawn failure); retry configuration: one crash, one fault, an S restart and a second handoff; stale-id configuration: one foreign-id frame. Further configurations: resume hook that cannot fail, fair timers (a timer fires only if nothing else can progress), slow S restart with prompt successors, and `version-one-links` (every link negotiated version 1: no answers, the old abort tail). Unique states: 9008 / 29824 / 13360 (main / retry / stale ids). Timeouts are free nondeterministic events. Not modelled: heartbeat frames, `bind_after_ready` and `Rebind` failing, `JournalClear` failing, partial frames, hook panics, pid reuse (the reap's identity check), the 60 s settle bound being short of a slow successor. **No counterexample is recorded: every `expect_red` list in `protocol_model.rs` is empty**, and a new one would be recorded there, never absorbed by editing a property.
+
+Two victim classifications in L1 are the model's reading of "sole owner" and are worth a reviewer's eye: O crashing after S received `SealComplete` owes exactly one server only while N is alive and S has not decided to abort (once S decides to roll back it kills N, and O is the owner again); the other victims are as listed in the row.
 
 Every property has a kernel mutant that turns it red. The sweep is `mise run test:mutants:rs` (`crates/handoff/tests/mutants/run.py`; the table is `mutants.py` beside it). It probes every configuration of `protocol_model.rs` (`probe_configs`, ignored, prints the red properties without asserting) on the pristine tree, applies each mutant to `src/kernel/*.rs`, probes again, and requires the mutant's property among the newly red ones; the file is restored from memory afterwards. The mutants, and the property each turns red (others in parentheses):
 
@@ -591,4 +659,4 @@ Every property has a kernel mutant that turns it red. The sweep is `mise run tes
 | L1 | M11: EOF while sealed treated as a clean close, no flock re-acquire (fair-timers config); M11b: N exits instead of taking over when S is gone (main config); M11c: S kills N on a `Ready` timeout although O is gone (main config) |
 | L2 (P10) | M12: post-`Begin` abort does not kill N |
 | L2b | M13: O resumes after a sealed abort without republishing the control socket (version-1-links config, where N rebinds right after `Ready`) |
-| L3 (P9, P9b) | M14: session state not reset on a new connection (slow-restart config) |
+| L3 | M14b: a restart does not reap the orphaned successor (retry config); M14 (P9, P9b): session state not reset on a new connection |

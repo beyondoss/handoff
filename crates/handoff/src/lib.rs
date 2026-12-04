@@ -22,6 +22,7 @@ pub mod incumbent;
 pub mod kernel;
 pub mod lock;
 pub mod metrics;
+pub mod process;
 pub mod protocol;
 pub mod role;
 pub mod sock;

@@ -28,6 +28,7 @@ use crate::fd::pass_listener_fds_on_spawn;
 use crate::frame::{FrameAccumulator, read_message, write_frame};
 use crate::kernel::supervisor as sk;
 use crate::metrics::events;
+use crate::process;
 use crate::protocol::{
     HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, negotiate_version, short_name,
 };
@@ -35,6 +36,17 @@ use crate::sock;
 use crate::state::{Phase, StateJournal};
 use crate::util::now_unix_ms;
 
+/// How long the journal-resume probe waits for the incumbent's `Hello`.
+const PROBE_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long `resume_from_journal` waits for an incumbent to answer after a
+/// crashed handoff: O waits out a successor's init before it resumes, and a
+/// successor that outlives S takes over once it is ready.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a handoff keeps retrying a refused connection to the incumbent.
+const CONNECT_RETRY: Duration = Duration::from_secs(2);
+const CONNECT_POLL: Duration = Duration::from_millis(20);
+/// Pause between attempts while settling.
+const SETTLE_POLL: Duration = Duration::from_millis(50);
 /// Floor for any phase read timeout. Reads shorter than this are likely a
 /// programming error (no time left to even receive one frame).
 const MIN_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -267,6 +279,7 @@ impl Supervisor {
             guard: None,
             child: None,
             successor_pid: 0,
+            successor_start: None,
             reading: sk::Peer::O,
             read_deadline: started_instant,
             seal_wait: false,
@@ -297,7 +310,7 @@ impl Supervisor {
                     None => sk::resume::Event::Journal(None),
                     Some(path) => match StateJournal::read(path) {
                         Ok(Some(j)) => {
-                            let key = (j.handoff_id, j.phase);
+                            let key = (j.handoff_id, j.phase, j.successor_pid);
                             journal = Some(j);
                             sk::resume::Event::Journal(Some(key))
                         }
@@ -313,11 +326,19 @@ impl Supervisor {
                         tracing::warn!(
                             handoff_id = %j.handoff_id,
                             phase = ?j.phase,
-                            "found prior handoff state on disk; verifying incumbent then clearing"
+                            "found prior handoff state on disk; settling it before clearing"
                         );
                     }
-                    self.probe_incumbent();
-                    sk::resume::Event::ProbeDone
+                    match self.settle_incumbent() {
+                        Some(pid) => sk::resume::Event::Probed(pid),
+                        None => sk::resume::Event::ProbeTimedOut,
+                    }
+                }
+                sk::resume::Action::ReapSuccessor => {
+                    if let Some(j) = journal.as_ref() {
+                        self.reap_successor(j);
+                    }
+                    sk::resume::Event::Reaped
                 }
                 sk::resume::Action::DeleteJournal => {
                     let path = self
@@ -331,6 +352,11 @@ impl Supervisor {
                             sk::resume::Event::DeleteFailed
                         }
                     }
+                }
+                sk::resume::Action::ReturnTimedOut => {
+                    return Err(Error::Timeout(
+                        "incumbent to settle after the prior handoff",
+                    ));
                 }
                 sk::resume::Action::ReturnJournal => return Ok(journal),
                 sk::resume::Action::ReturnNone => return Ok(None),
@@ -346,29 +372,89 @@ impl Supervisor {
         }
     }
 
-    /// Best-effort liveness probe of the incumbent. The incumbent runs its own
-    /// EOF-disconnect recovery, so this just confirms we can reach it.
-    fn probe_incumbent(&self) {
-        match UnixStream::connect(&self.socket_path) {
-            Ok(mut stream) => {
-                // Drain the incumbent's Hello frame so the new session is
-                // clean; then drop the connection — incumbent observes EOF
-                // and its session-close path runs. A read error here is not
-                // fatal (the EOF on drop still triggers the incumbent's
-                // session-close path) but we log it at debug so a corrupted
-                // Hello can be correlated post-mortem.
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                if let Err(e) = read_message(&mut stream) {
-                    tracing::debug!(
-                        error = %e,
-                        "incumbent Hello read failed during journal resume probe; \
-                         continuing — EOF on drop will reset incumbent session"
-                    );
+    /// Connect to the control socket. A refusal (or a missing path) is retried
+    /// for [`CONNECT_RETRY`]: a successor that committed binds the socket just
+    /// after the prior incumbent exits, so a handoff that starts right after
+    /// one (or after a supervisor restart) can find nobody listening for a
+    /// moment. Any other error, and a refusal that outlasts the window, fail.
+    fn connect_incumbent(&self) -> Result<UnixStream> {
+        let deadline = Instant::now() + CONNECT_RETRY;
+        loop {
+            match UnixStream::connect(&self.socket_path) {
+                Ok(stream) => return Ok(stream),
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound)
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(CONNECT_POLL);
                 }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "incumbent unreachable during journal resume");
+        }
+    }
+
+    /// Wait until an incumbent answers on the control socket and return the pid
+    /// in its `Hello`; `None` if none does within [`SETTLE_TIMEOUT`].
+    ///
+    /// Each attempt connects, reads the `Hello` and drops the connection, so
+    /// whoever answered observes EOF and an incumbent that lost its supervisor
+    /// runs its own recovery. An incumbent that is recovering is not accepting
+    /// (it is waiting for the flock or still initializing), so a refusal or a
+    /// silent connection is retried: the incumbent that answers is the one that
+    /// holds the flock.
+    fn settle_incumbent(&self) -> Option<u32> {
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        loop {
+            match UnixStream::connect(&self.socket_path) {
+                Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(PROBE_HELLO_TIMEOUT));
+                    match read_message(&mut stream) {
+                        Ok((
+                            _,
+                            Message::Hello {
+                                role: Side::Incumbent,
+                                pid,
+                                ..
+                            },
+                        )) => return Some(pid),
+                        Ok(_) => {}
+                        Err(e) => tracing::debug!(error = %e, "no Hello from the incumbent yet"),
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "incumbent not reachable yet"),
             }
+            if Instant::now() >= deadline {
+                tracing::warn!("no incumbent answered while settling the prior handoff");
+                return None;
+            }
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+
+    /// Kill the successor a crashed supervisor left behind, so it cannot take
+    /// the flock the next handoff's incumbent releases, and wait until it is
+    /// gone. Called only once an incumbent other than the successor answered,
+    /// so the successor holds nothing and cannot become the incumbent.
+    ///
+    /// The journaled `(pid, start id)` must still name a live process, so a pid
+    /// that has since been reused is never signalled; with no start id (a
+    /// platform that cannot read one, or a 0.1.x journal) nothing is killed.
+    fn reap_successor(&self, j: &StateJournal) {
+        let (Some(pid), Some(start)) = (j.successor_pid, j.successor_start) else {
+            tracing::warn!("journal has no successor identity; leaving the successor alone");
+            return;
+        };
+        if pid == std::process::id() || process::start_id(pid) != Some(start) {
+            return; // gone, or the pid belongs to someone else now
+        }
+        tracing::warn!(pid, "killing the successor of a crashed handoff");
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process::start_id(pid) == Some(start) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -458,6 +544,7 @@ impl Supervisor {
         handoff_id: HandoffId,
         phase: Phase,
         successor_pid: u32,
+        successor_start: Option<u64>,
         started_at_unix_ms: u64,
     ) -> Result<()> {
         if let Some(path) = &self.journal_path {
@@ -467,6 +554,7 @@ impl Supervisor {
                 incumbent_pid: std::process::id(),
                 successor_pid: Some(successor_pid),
                 started_at_unix_ms,
+                successor_start,
             }
             .write_atomic(path)?;
         }
@@ -509,6 +597,8 @@ struct Run<'a> {
     /// N after `DisarmChild`.
     child: Option<Child>,
     successor_pid: u32,
+    /// `successor_pid`'s start id, recorded in the journal.
+    successor_start: Option<u64>,
     /// The peer and absolute deadline of the read in progress.
     reading: sk::Peer,
     read_deadline: Instant,
@@ -534,7 +624,7 @@ impl Run<'_> {
     }
 
     fn connect_o(&mut self) -> Result<Link> {
-        let mut stream = UnixStream::connect(&self.sup.socket_path)?;
+        let mut stream = self.sup.connect_incumbent()?;
         sock::configure_control_stream(&stream, sock::CONTROL_WRITE_TIMEOUT)?;
         // One accumulator per stream, held for the whole handoff: it carries
         // partial frames across the per-phase receive timeouts that are armed
@@ -562,6 +652,7 @@ impl Run<'_> {
         let child = self.sup.spawn_successor(&self.spec, n_end.as_raw_fd())?;
         let guard = ChildGuard::new(child);
         self.successor_pid = guard.id();
+        self.successor_start = process::start_id(self.successor_pid);
         self.guard = Some(guard);
         // Drop our parent-side copy of n_end now that the child has its own
         // duplicate. The kernel keeps the socket alive via the child's FD.
@@ -596,6 +687,7 @@ impl Run<'_> {
             self.handoff_id,
             phase,
             self.successor_pid,
+            self.successor_start,
             self.started_unix_ms,
         )
     }

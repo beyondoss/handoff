@@ -70,5 +70,7 @@ mutant("M13", ["L2b"], "incumbent.rs", """        (Wait::AbortAcquire, Event::Ac
             s.wait = Wait::AbortResume { was_sealed: true };
         }""")
 
+mutant("M14b", ["L3"], "supervisor.rs", """            (Wait::Probe(Some(n)), Event::Probed(owner)) if owner != n => {""", """            (Wait::Probe(Some(n)), Event::Probed(owner)) if false && owner != n => {""")
+
 mutant("M14", ["L3", "P9", "P9b"], "incumbent.rs", """            s.session = Session::default();
 """, """""")
