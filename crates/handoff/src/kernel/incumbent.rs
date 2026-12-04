@@ -7,7 +7,7 @@
 
 use crate::crash::points;
 use crate::drainable::{DrainReport, SealReport};
-use crate::protocol::{HandoffId, Message, short_name};
+use crate::protocol::{HandoffId, Message, PROTO_ACKS, ProtoVersion, short_name};
 
 /// Why a session ended in error. Logged by the shell; `Io` and `Hook` mean
 /// the shell holds the underlying error.
@@ -52,6 +52,9 @@ pub struct Session {
     pub sealed: bool,
     /// `drain` returned Ok for the current handoff and no resume ran since.
     pub drained: bool,
+    /// The protocol version negotiated on this connection. Frames new in a
+    /// version are sent only at or above it.
+    pub proto: ProtoVersion,
 }
 
 /// What the kernel is waiting for.
@@ -66,11 +69,19 @@ pub enum Wait {
     /// After `SealFailed` was sent: waiting for the resume that follows it.
     SealFailedResume,
     AbortAcquire,
+    /// The flock is back; the control socket is being republished.
+    AbortRebind,
     AbortResume {
         was_sealed: bool,
     },
     CleanupResume(Outcome),
+    /// `Commit` was received: waiting for the successor to own the control
+    /// socket (or, if it died first, for the flock to come back).
+    CommitAcquire,
     RecoverAcquire,
+    /// The successor did not take over in time and is being killed.
+    RecoverKill,
+    RecoverRebind,
     RecoverResume,
     /// `serve` has returned.
     Exited,
@@ -82,6 +93,9 @@ pub struct State {
     pub lock: bool,
     pub session: Session,
     pub wait: Wait,
+    /// The successor that did not take over in time has been killed in this
+    /// recovery; a second timeout is terminal.
+    pub killed: bool,
 }
 
 impl State {
@@ -91,6 +105,7 @@ impl State {
             lock: true,
             session: Session::default(),
             wait: Wait::Idle,
+            killed: false,
         }
     }
 }
@@ -103,8 +118,11 @@ impl Default for State {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
-    /// Accepted a connection and the Hello/HelloAck exchange succeeded.
-    Connected,
+    /// Accepted a connection and the Hello/HelloAck exchange succeeded, at
+    /// protocol version `proto`.
+    Connected {
+        proto: ProtoVersion,
+    },
     /// Accepted a connection but the Hello/HelloAck exchange failed.
     ConnectFailed,
     Frame(Message),
@@ -118,9 +136,26 @@ pub enum Event {
     /// `seal` failed; carries the error's display text.
     SealErr(String),
     ResumeOk,
-    ResumeErr,
+    /// `resume_after_abort` failed; carries the error's display text.
+    ResumeErr(String),
     AcquireOk,
     AcquireErr,
+    /// The recovery wait ended because the control socket path is no longer
+    /// this process's: a successor holds the flock and has bound it.
+    TakenOver,
+    /// The wait for a successor that holds the flock outlasted its bound with
+    /// the control socket still not the successor's.
+    TakeoverTimedOut,
+    /// `KillSuccessor`: the successor is gone (killed, or it had already
+    /// exited).
+    SuccessorKilled,
+    /// `KillSuccessor`: the successor could not be killed (its identity could
+    /// not be established, or the kill failed).
+    KillFailed,
+    /// The control socket was republished.
+    RebindOk,
+    /// Republishing it failed; carries the error's display text.
+    RebindErr(String),
     /// A `Send` or `SendHeartbeat` action failed.
     SendFailed,
 }
@@ -131,6 +166,16 @@ pub enum ExitKind {
     Committed,
     /// `serve` returns the flock re-acquire error: O cannot resume.
     LockLost,
+    /// `serve` returns the resume failure. A `resume_after_abort` that failed
+    /// is terminal: O's writer state is unknown, so it must not keep serving.
+    ResumeFailed,
+    /// `serve` returns `Ok(())`: a successor holds the flock and owns the
+    /// control socket, so this process has nothing left to do.
+    TakenOver,
+    /// `serve` returns an error: a successor holds the flock, never took over,
+    /// and could not be killed. Nothing serves and O cannot fix that, so it
+    /// ends rather than wait for ever.
+    SuccessorStuck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -146,13 +191,39 @@ pub enum Action {
     /// Call `drainable.resume_after_abort`. Result-yielding: `ResumeOk` or
     /// `ResumeErr`.
     CallResume,
-    /// Acquire the data-dir flock; `retry` waits up to `RESUME_FLOCK_TIMEOUT`
-    /// for a transient holder. Result-yielding: `AcquireOk` or `AcquireErr`.
+    /// Acquire the data-dir flock. Result-yielding: `AcquireOk` or
+    /// `AcquireErr` (the flock is held, or the acquire failed).
+    ///
+    /// With `retry`, a held flock is waited for, as long as it takes: the
+    /// holder is a successor that took it after `SealComplete` and is either
+    /// still initializing (it will own the control socket, or die and free
+    /// the flock) or already the incumbent. The wait ends with `TakenOver` as
+    /// soon as the control socket path is no longer this process's and a live
+    /// process listens on it: that process is the incumbent (and, between
+    /// handoffs, has released the flock to seal, so a free flock is not this
+    /// process's to take); with `AcquireOk` when the flock is free and there
+    /// is no such owner (the successor that bound the path died); or with
+    /// `AcquireErr` if the acquire itself fails.
     AcquireLock { retry: bool },
+    /// The wait after a `Commit`: like `AcquireLock { retry: true }`, but for a
+    /// successor that has already sent `Ready` (its init is done), so its
+    /// bound is short. Same results.
+    AwaitTakeover,
+    /// Kill the successor named in `PrepareHandoff`, unless it has taken over
+    /// in the meantime. Result-yielding: `TakenOver` (it has: leave it),
+    /// `SuccessorKilled` or `KillFailed`.
+    KillSuccessor,
+    /// Bind a fresh control socket at the configured path, replacing whatever
+    /// is there, and serve on it from now on. Result-yielding: `RebindOk` or
+    /// `RebindErr`. O does this after a post-seal resume: a successor that
+    /// bound the path and died leaves it pointing at a dead socket.
+    Rebind,
     /// Drop the flock.
     ReleaseLock,
     /// Write a frame. Failure yields `SendFailed`.
     Send(Message),
+    /// Write a frame; a failure is ignored (O is exiting).
+    SendBestEffort(Message),
     /// Echo a heartbeat. Failure yields `SendFailed`.
     SendHeartbeat,
     /// Crash-injection point (test builds only).
@@ -189,9 +260,12 @@ fn end(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
 fn close(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
     a.push(Action::CloseStream);
     match o {
+        // A `Commit` is a promise that N will own the control socket, not
+        // proof: N may die before it binds. O leaves only when it sees N own
+        // it, and takes the flock back if N died first.
         Outcome::Committed => {
-            a.push(Action::Exit(ExitKind::Committed));
-            s.wait = Wait::Exited;
+            a.push(Action::AwaitTakeover);
+            s.wait = Wait::CommitAcquire;
         }
         Outcome::Closed => {
             a.push(Action::NextSession);
@@ -208,6 +282,32 @@ fn close(s: &mut State, a: &mut Vec<Action>, o: Outcome) {
             }
         }
     }
+}
+
+/// A `resume_after_abort` that failed ends O: its writer state is unknown, so
+/// it neither retries (P9: at most one resume per abort) nor keeps serving.
+/// `ack` is the handoff to tell S about, on a connection that has one.
+fn resume_failed(s: &mut State, a: &mut Vec<Action>, error: String, ack: Option<HandoffId>) {
+    if let Some(handoff_id) = ack
+        && s.session.proto >= PROTO_ACKS
+    {
+        a.push(Action::SendBestEffort(Message::ResumeFailed {
+            handoff_id,
+            error,
+        }));
+    }
+    a.push(Action::SessionError(Reason::Hook));
+    a.push(Action::CloseStream);
+    a.push(Action::Exit(ExitKind::ResumeFailed));
+    s.wait = Wait::Exited;
+}
+
+/// O has resumed: tell S (on a connection that answers) and read on.
+fn resumed(s: &mut State, a: &mut Vec<Action>, handoff_id: HandoffId) {
+    if s.session.proto >= PROTO_ACKS {
+        a.push(Action::Send(Message::Resumed { handoff_id }));
+    }
+    read(s, a);
 }
 
 fn read(s: &mut State, a: &mut Vec<Action>) {
@@ -255,13 +355,13 @@ fn frame(s: &mut State, a: &mut Vec<Action>, m: Message) {
             if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("Resume for unknown id"));
             }
-            abort(s, a);
+            abort(s, a, handoff_id);
         }
         Message::Abort { handoff_id, .. } => {
             if s.session.active != Some(handoff_id) {
                 return fail(s, a, Reason::Unexpected("Abort for unknown id"));
             }
-            abort(s, a);
+            abort(s, a, handoff_id);
         }
         Message::Heartbeat { .. } => {
             a.push(Action::SendHeartbeat);
@@ -273,8 +373,9 @@ fn frame(s: &mut State, a: &mut Vec<Action>, m: Message) {
 
 /// `Abort` and `ResumeAfterAbort` for the active id. Sealed: re-acquire the
 /// flock first, then resume, so a failed acquire leaves the single resume to
-/// the recovery path. Drained only: resume. Neither: just clear the id.
-fn abort(s: &mut State, a: &mut Vec<Action>) {
+/// the recovery path. Drained only: resume. Neither: nothing to resume, O is
+/// already serving. All three answer `Resumed` where the connection does.
+fn abort(s: &mut State, a: &mut Vec<Action>, id: HandoffId) {
     if s.session.sealed {
         a.push(Action::AcquireLock { retry: false });
         s.wait = Wait::AbortAcquire;
@@ -283,7 +384,7 @@ fn abort(s: &mut State, a: &mut Vec<Action>) {
         s.wait = Wait::AbortResume { was_sealed: false };
     } else {
         s.session.active = None;
-        read(s, a);
+        resumed(s, a, id);
     }
 }
 
@@ -291,8 +392,11 @@ fn abort(s: &mut State, a: &mut Vec<Action>) {
 pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
     let mut a = Vec::new();
     match (s.wait, ev) {
-        (Wait::Idle, Event::Connected) => {
-            s.session = Session::default();
+        (Wait::Idle, Event::Connected { proto }) => {
+            s.session = Session {
+                proto,
+                ..Session::default()
+            };
             read(&mut s, &mut a);
         }
         (Wait::Idle, Event::ConnectFailed) => {
@@ -358,40 +462,101 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             s.session.active = None;
             read(&mut s, &mut a);
         }
-        (Wait::SealFailedResume, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::SealFailedResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
         (Wait::AbortAcquire, Event::AcquireOk) => {
             s.lock = true;
+            a.push(Action::Rebind);
+            s.wait = Wait::AbortRebind;
+        }
+        (Wait::AbortAcquire, Event::AcquireErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortRebind, Event::RebindOk) => {
             a.push(Action::CallResume);
             s.wait = Wait::AbortResume { was_sealed: true };
         }
-        (Wait::AbortAcquire, Event::AcquireErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortRebind, Event::RebindErr(e)) => {
+            let id = s.session.active;
+            resume_failed(&mut s, &mut a, e, id)
+        }
         (Wait::AbortResume { was_sealed }, Event::ResumeOk) => {
             if was_sealed {
                 s.session.sealed = false;
             }
+            let id = s.session.active.expect("an abort resumes an active id");
             s.session.drained = false;
             s.session.active = None;
-            read(&mut s, &mut a);
+            resumed(&mut s, &mut a, id);
         }
-        (Wait::AbortResume { .. }, Event::ResumeErr) => fail(&mut s, &mut a, Reason::Hook),
+        (Wait::AbortResume { .. }, Event::ResumeErr(e)) => {
+            let id = s.session.active;
+            resume_failed(&mut s, &mut a, e, id)
+        }
 
-        // The cleanup resume's result is logged, never acted on.
-        (Wait::CleanupResume(o), Event::ResumeOk | Event::ResumeErr) => close(&mut s, &mut a, o),
+        (Wait::CleanupResume(o), Event::ResumeOk) => close(&mut s, &mut a, o),
+        (Wait::CleanupResume(_), Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
+        // The flock is free but a live process owns the control socket: it is
+        // the incumbent, between handoffs (it released the flock to seal). It
+        // is not O's to take.
         (Wait::RecoverAcquire, Event::AcquireOk) => {
             s.lock = true;
-            a.push(Action::CallResume);
-            s.wait = Wait::RecoverResume;
+            a.push(Action::Rebind);
+            s.wait = Wait::RecoverRebind;
         }
         (Wait::RecoverAcquire, Event::AcquireErr) => {
             a.push(Action::Exit(ExitKind::LockLost));
             s.wait = Wait::Exited;
         }
-        (Wait::RecoverResume, Event::ResumeOk | Event::ResumeErr) => {
+        (Wait::RecoverAcquire, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::TakenOver));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverAcquire | Wait::CommitAcquire, Event::TakeoverTimedOut) => {
+            if s.killed {
+                a.push(Action::Exit(ExitKind::SuccessorStuck));
+                s.wait = Wait::Exited;
+            } else {
+                s.killed = true;
+                a.push(Action::KillSuccessor);
+                s.wait = Wait::RecoverKill;
+            }
+        }
+        (Wait::RecoverKill, Event::SuccessorKilled) => {
+            a.push(Action::AcquireLock { retry: true });
+            s.wait = Wait::RecoverAcquire;
+        }
+        (Wait::RecoverKill, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::TakenOver));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverKill, Event::KillFailed) => {
+            a.push(Action::Exit(ExitKind::SuccessorStuck));
+            s.wait = Wait::Exited;
+        }
+        (Wait::CommitAcquire, Event::TakenOver) => {
+            a.push(Action::Exit(ExitKind::Committed));
+            s.wait = Wait::Exited;
+        }
+        (Wait::CommitAcquire, Event::AcquireOk) => {
+            s.lock = true;
+            a.push(Action::Rebind);
+            s.wait = Wait::RecoverRebind;
+        }
+        (Wait::CommitAcquire, Event::AcquireErr) => {
+            a.push(Action::Exit(ExitKind::LockLost));
+            s.wait = Wait::Exited;
+        }
+        (Wait::RecoverRebind, Event::RebindOk) => {
+            a.push(Action::CallResume);
+            s.wait = Wait::RecoverResume;
+        }
+        (Wait::RecoverRebind, Event::RebindErr(e)) => resume_failed(&mut s, &mut a, e, None),
+        (Wait::RecoverResume, Event::ResumeOk) => {
+            s.killed = false;
             a.push(Action::NextSession);
             s.wait = Wait::Idle;
         }
+        (Wait::RecoverResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),
 
         // A write failed. The state already reflects everything the batch
         // did before the failing action, exactly as at a `?`.

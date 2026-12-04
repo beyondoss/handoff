@@ -10,6 +10,9 @@
 //! | `HANDOFF_MARKER_DIR`     | Lifecycle markers + crash markers go here |
 //! | `HANDOFF_CRASH_AT`       | If set + matches `crash_here!` point → exit 99 |
 //! | `HANDOFF_SEAL_FAILS_ONCE`| `"1"` → `Drainable::seal` returns Err once |
+//! | `HANDOFF_RESUME_FAILS`   | `"1"` → `Drainable::resume_after_abort` returns Err |
+//! | `HANDOFF_HANG_AFTER_FLOCK`| `"1"` → a successor holds the flock and hangs for ever (hung init) |
+//! | `HANDOFF_ACQUIRE_WAIT`   | `"1"` → a successor reaches the flock 300ms late and then retries (up to 30s) instead of failing at once |
 //!
 //! Markers emitted (under `HANDOFF_MARKER_DIR`):
 //!
@@ -80,8 +83,34 @@ fn run_successor(
     // The successor must hold the data-dir flock before binding the control
     // socket — this matches the architecture invariant: N refuses to write
     // until it holds the flock.
-    let lock = DataDirLock::acquire(data_dir).context("successor acquire flock")?;
+    let lock = if std::env::var("HANDOFF_ACQUIRE_WAIT").as_deref() == Ok("1") {
+        // A consumer that waits for the flock: an orphaned successor of a
+        // crashed handoff that waits like this takes it the moment the
+        // incumbent releases it.
+        // It starts late (slow init before it reaches the flock), so the
+        // incumbent recovering after the crash gets there first.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match DataDirLock::acquire(data_dir) {
+                Ok(lock) => break lock,
+                Err(handoff::Error::LockHeld { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                Err(e) => return Err(e).context("successor acquire flock"),
+            }
+        }
+    } else {
+        DataDirLock::acquire(data_dir).context("successor acquire flock")?
+    };
 
+    if std::env::var("HANDOFF_HANG_AFTER_FLOCK").as_deref() == Ok("1") {
+        // A hung init: holds the flock, never announces, never binds.
+        write_marker("successor-hung");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
     crash_here!(primitive_points::N_BEFORE_ANNOUNCE_READY);
     // Optional artificial delay before `Ready` is written. Used by the
     // wire-race test for the Ready phase: with N stalled this long, the
@@ -128,6 +157,7 @@ struct TestDrainable {
     seal_delay_ms: u64,
     /// Same, but for `drain()`.
     drain_delay_ms: u64,
+    resume_fails: bool,
     drain_count: Arc<AtomicU32>,
     seal_count: Arc<AtomicU32>,
     resume_count: Arc<AtomicU32>,
@@ -148,6 +178,7 @@ impl TestDrainable {
             seal_fails_once: Arc::new(AtomicBool::new(fails)),
             seal_delay_ms,
             drain_delay_ms,
+            resume_fails: std::env::var("HANDOFF_RESUME_FAILS").as_deref() == Ok("1"),
             drain_count: Arc::new(AtomicU32::new(0)),
             seal_count: Arc::new(AtomicU32::new(0)),
             resume_count: Arc::new(AtomicU32::new(0)),
@@ -191,6 +222,9 @@ impl Drainable for TestDrainable {
     fn resume_after_abort(&self) -> handoff::Result<()> {
         self.resume_count.fetch_add(1, Ordering::SeqCst);
         write_marker("resume-called");
+        if self.resume_fails {
+            return Err(handoff::Error::Protocol("injected resume failure".into()));
+        }
         Ok(())
     }
 

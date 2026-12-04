@@ -72,6 +72,22 @@ pub enum Error {
     #[error("handoff aborted by peer: {0}")]
     Aborted(String),
 
+    /// The incumbent's `Drainable::resume_after_abort` failed. It cannot serve
+    /// and has exited (or is exiting): the abort did not restore the system.
+    #[error("incumbent could not resume after the abort: {0}")]
+    ResumeFailed(String),
+
+    /// A restarted supervisor found the successor of a crashed handoff still
+    /// running and could not establish that the pid is the process it spawned
+    /// (the platform cannot read a start id, or the journal has none), so it
+    /// did not kill it and did not clear the journal. Kill the process or
+    /// delete the journal yourself.
+    #[error(
+        "successor pid {pid} of a crashed handoff is still running and its identity cannot be \
+         verified; journal kept"
+    )]
+    OrphanedSuccessor { pid: u32 },
+
     #[error("required env var {0} not set")]
     MissingEnv(&'static str),
 

@@ -90,6 +90,11 @@ pub struct Fixture {
     pub logs: PathBuf,
     pub primitive_binary: PathBuf,
     pub supervisor_binary: PathBuf,
+    /// Binary to cold-start as the initial incumbent, when it is not
+    /// `primitive_binary` (which the supervisor spawns as the successor).
+    /// Lets a test pair an incumbent of one version with a successor of
+    /// another.
+    pub incumbent_binary: Option<PathBuf>,
 }
 
 /// Build a [`Fixture`] from a test, resolving the fixture binary paths at
@@ -128,8 +133,16 @@ impl Fixture {
             logs,
             primitive_binary,
             supervisor_binary,
+            incumbent_binary: None,
             _root: root,
         }
+    }
+
+    /// Cold-start `binary` as the initial incumbent instead of the primitive
+    /// the supervisor spawns as the successor.
+    pub fn with_incumbent_binary(mut self, binary: PathBuf) -> Self {
+        self.incumbent_binary = Some(binary);
+        self
     }
 
     /// Cold-start the primitive binary as the initial incumbent. Returns a
@@ -140,8 +153,10 @@ impl Fixture {
             fixture: self,
             crash_at: None,
             seal_fails: false,
+            resume_fails: false,
             seal_delay_ms: 0,
             drain_delay_ms: 0,
+            stall: None,
         }
     }
 
@@ -155,6 +170,9 @@ impl Fixture {
             drain_grace_ms: None,
             deadline_ms: None,
             ready_delay_ms: None,
+            stall: None,
+            acquire_wait: false,
+            hang: false,
         }
     }
 
@@ -265,8 +283,10 @@ pub struct PrimitiveBuilder<'a> {
     fixture: &'a Fixture,
     crash_at: Option<&'static str>,
     seal_fails: bool,
+    resume_fails: bool,
     seal_delay_ms: u64,
     drain_delay_ms: u64,
+    stall: Option<(&'static str, Duration)>,
 }
 
 impl PrimitiveBuilder<'_> {
@@ -281,6 +301,20 @@ impl PrimitiveBuilder<'_> {
     /// next request. Resets after firing once.
     pub fn seal_fails_once(mut self) -> Self {
         self.seal_fails = true;
+        self
+    }
+
+    /// Hold the primitive at the named point for `delay` (it does not
+    /// crash): lets another process act first, deterministically.
+    pub fn stall_at(mut self, point: &'static str, delay: Duration) -> Self {
+        self.stall = Some((point, delay));
+        self
+    }
+
+    /// Configure the test drainable to return `Err` from every
+    /// `resume_after_abort`.
+    pub fn resume_fails(mut self) -> Self {
+        self.resume_fails = true;
         self
     }
 
@@ -301,7 +335,11 @@ impl PrimitiveBuilder<'_> {
     /// Spawn the primitive subprocess. Blocks until the primitive has
     /// written its `serving.marker`, or `timeout` elapses.
     pub fn spawn(self, ready_timeout: Duration) -> Process {
-        let binary = &self.fixture.primitive_binary;
+        let binary = self
+            .fixture
+            .incumbent_binary
+            .as_ref()
+            .unwrap_or(&self.fixture.primitive_binary);
         let log_path = self.fixture.logs.join("primitive.log");
         let mut cmd = Command::new(binary);
         cmd.env("HANDOFF_DATA_DIR", &self.fixture.data_dir)
@@ -314,12 +352,20 @@ impl PrimitiveBuilder<'_> {
                 "HANDOFF_SEAL_FAILS_ONCE",
                 if self.seal_fails { "1" } else { "0" },
             )
+            .env(
+                "HANDOFF_RESUME_FAILS",
+                if self.resume_fails { "1" } else { "0" },
+            )
             .env("HANDOFF_SEAL_DELAY_MS", self.seal_delay_ms.to_string())
             .env("HANDOFF_DRAIN_DELAY_MS", self.drain_delay_ms.to_string())
             .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(open_log(&log_path))
             .stderr(open_log(&log_path));
+        if let Some((point, delay)) = self.stall {
+            cmd.env("HANDOFF_STALL_AT", point)
+                .env("HANDOFF_STALL_MS", delay.as_millis().to_string());
+        }
 
         let child = cmd.spawn().expect("spawn test primitive");
         let pid = child.id();
@@ -347,6 +393,9 @@ pub struct SupervisorBuilder<'a> {
     drain_grace_ms: Option<u64>,
     deadline_ms: Option<u64>,
     ready_delay_ms: Option<u64>,
+    stall: Option<(&'static str, Duration)>,
+    acquire_wait: bool,
+    hang: bool,
 }
 
 impl SupervisorBuilder<'_> {
@@ -361,6 +410,27 @@ impl SupervisorBuilder<'_> {
     /// [`primitive_points`] constant prefixed `N_*`.
     pub fn crash_successor_at(mut self, point: &'static str) -> Self {
         self.crash_at_successor = Some(point);
+        self
+    }
+
+    /// The spawned successor waits for the flock (retries up to 30s) instead
+    /// of failing at once when it is held.
+    pub fn successor_waits_for_flock(mut self) -> Self {
+        self.acquire_wait = true;
+        self
+    }
+
+    /// The spawned successor takes the flock and then hangs for ever: alive,
+    /// holding the flock, never announcing or binding.
+    pub fn successor_hangs_after_flock(mut self) -> Self {
+        self.hang = true;
+        self
+    }
+
+    /// Hold the supervisor at the named point for `delay` (it does not
+    /// crash): lets another process act in the gap, deterministically.
+    pub fn stall_supervisor_at(mut self, point: &'static str, delay: Duration) -> Self {
+        self.stall = Some((point, delay));
         self
     }
 
@@ -427,6 +497,16 @@ impl SupervisorBuilder<'_> {
             .stdin(Stdio::null())
             .stdout(open_log(&log_path))
             .stderr(open_log(&log_path));
+        if let Some((point, delay)) = self.stall {
+            cmd.env("HANDOFF_STALL_AT", point)
+                .env("HANDOFF_STALL_MS", delay.as_millis().to_string());
+        }
+        if self.acquire_wait {
+            cmd.env("HANDOFF_ACQUIRE_WAIT", "1");
+        }
+        if self.hang {
+            cmd.env("HANDOFF_HANG_AFTER_FLOCK", "1");
+        }
 
         let mut child = cmd.spawn().expect("spawn test supervisor");
         let exit_status = wait_with_timeout(&mut child, timeout)

@@ -48,13 +48,16 @@ def probe():
         if m:
             red[m.group(1)] = set(ast.literal_eval(m.group(2)))
     if not red:
-        sys.exit("probe produced no PROBE lines:\n" + out[-3000:])
+        raise RuntimeError("probe produced no PROBE lines:\n" + out[-3000:])
     return red
 
 
 def main():
     only = set(sys.argv[1:])
-    base = probe()
+    try:
+        base = probe()
+    except RuntimeError as e:
+        sys.exit(str(e))
     print("baseline red:", {k: sorted(v) for k, v in base.items() if v})
     failed = []
     for mid, props, f, old, new in MUTANTS:
@@ -69,6 +72,10 @@ def main():
         try:
             open(path, "w").write(src.replace(old, new))
             red = probe()
+        except RuntimeError as e:
+            print(f"{mid}: DOES NOT COMPILE / RUN\n{e}")
+            failed.append(mid)
+            continue
         finally:
             open(path, "w").write(src)
         newly = {k: sorted(v - base.get(k, set())) for k, v in red.items()}

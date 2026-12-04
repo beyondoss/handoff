@@ -4,6 +4,7 @@
 mod common;
 
 use std::thread;
+use std::time::Duration;
 
 use handoff::frame::{read_message, write_message};
 use handoff::protocol::{HandoffId, Message, PROTO_MAX};
@@ -79,6 +80,11 @@ fn seal_failure_retains_flock_and_allows_retry() {
     // After SealFailed, the incumbent must have asked the consumer to restart
     // accepting connections — otherwise O sits idle while the flock is still
     // held.
+    // O sends `SealFailed` first and resumes right after, so poll for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while state.lock().unwrap().resumed == 0 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         state.lock().unwrap().resumed,
         1,

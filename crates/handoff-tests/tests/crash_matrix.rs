@@ -300,13 +300,13 @@ fn supervisor_crashes_after_commit_orphans_n_but_recovers() {
 ///   the flock (O released it during seal), then writes `Ready` — which
 ///   *succeeds* because the small frame fits in the socket buffer
 ///   despite S having closed its end. N completes `announce_and_bind`
-///   and becomes the new incumbent. O exits via the recovery path
-///   (can't re-acquire the flock, retries briefly, gives up).
+///   and becomes the new incumbent. O's recovery wait sees N own the
+///   control socket and exits.
 ///
 /// - **Outcome B (less common)**: the kernel notices the closed peer
 ///   before N's `Ready` write completes; the write returns `EPIPE`, N
 ///   exits, releasing the flock. O's recovery path (with the
-///   `acquire_with_short_retry`) eventually acquires the flock and
+///   recovery wait) eventually acquires the flock and
 ///   resumes serving.
 ///
 /// Both outcomes leave the system with one live incumbent holding the
@@ -326,7 +326,7 @@ fn supervisor_crashes_after_begin_sent_converges() {
     assert!(fx.wait_marker("successor-begin", Duration::from_secs(3)));
 
     // Wait for the system to settle: either O re-acquires the flock via
-    // its recovery path (bounded by `RESUME_FLOCK_TIMEOUT` = 2s) or N
+    // its recovery wait (it waits as long as N holds the flock) or N
     // completes `announce_and_bind` and writes the `successor-ready`
     // marker. Poll for either signal so the test is not pinned to a
     // worst-case wall-clock sleep on slow CI.
@@ -390,16 +390,21 @@ fn supervisor_crashes_after_begin_sent_converges() {
 
 /// L1 counterexample from `crates/handoff/tests/protocol_model.rs`: S crashes
 /// right after `Begin`, N holds the flock through a slow init (longer than
-/// O's `RESUME_FLOCK_TIMEOUT` of 2s), then its `Ready` write fails (S is
-/// gone) and N exits. O gave up re-acquiring the flock at 2s and exited. The
-/// system must still end with one live incumbent; today neither is left.
-///
-/// Ignored because it fails: it documents a known bug (run with `--ignored`).
+/// the 2s window O used to wait), then its `Ready` write fails (S is gone).
+/// N used to exit there, and O had already given up: nothing served. O now
+/// waits as long as N holds the flock, and N, which cannot be aborted any
+/// more, takes over; O exits once N owns the control socket.
 #[test]
-#[ignore = "known bug: O gives up at 2s while a slow N holds the flock, then N exits (model counterexample L1)"]
 fn supervisor_crashes_after_begin_with_slow_successor_converges() {
     let fx = fixture!();
-    let primitive = fx.cold_start_primitive().spawn(SPAWN);
+    // O pauses after `SealComplete` so that N, not O, wins the flock.
+    let primitive = fx
+        .cold_start_primitive()
+        .stall_at(
+            points::O_AFTER_SEAL_COMPLETE_SENT,
+            Duration::from_millis(600),
+        )
+        .spawn(SPAWN);
     let o_pid = primitive.pid;
 
     let exit = fx
@@ -410,16 +415,124 @@ fn supervisor_crashes_after_begin_with_slow_successor_converges() {
     exit.assert_crashed_at(&fx, points::S_AFTER_BEGIN_SENT);
     assert!(fx.wait_marker("successor-begin", Duration::from_secs(3)));
 
-    // Let O's 2s recovery window and N's 5s init both run out.
-    std::thread::sleep(Duration::from_secs(8));
-
+    // Let O's old 2s window and N's 5s init both run out.
+    assert!(
+        fx.wait_marker("successor-ready", Duration::from_secs(10)),
+        "N must take over once its Ready write fails\n{}\n{}",
+        std::fs::read_to_string(fx.logs.join("supervisor.log")).unwrap_or_default(),
+        primitive.tail_log()
+    );
+    let n_pid: u32 = read_marker_value(&fx.markers, "successor-pid")
+        .expect("successor wrote its pid")
+        .parse()
+        .expect("pid is a u32");
     match fx.flock_state() {
-        FlockState::Held { alive: true, .. } => {}
+        FlockState::Held { pid, alive: true } => assert_eq!(pid as u32, n_pid),
         other => panic!(
-            "neither O (pid {o_pid}) nor N serves after S crashed after Begin with a slow \
-             successor: flock {other:?}, successor-ready={}",
+            "N (pid {n_pid}) must hold the flock; O was pid {o_pid}: {other:?}, \
+             successor-ready={}",
             fx.marker_exists("successor-ready")
         ),
+    }
+    assert!(fx.control_socket_serves(), "the control socket is N's");
+    // O saw N own the control socket and exited cleanly.
+    primitive
+        .wait_exit(Duration::from_secs(5))
+        .assert_clean_exit();
+}
+
+/// O crashes right after `SealComplete`; N is slow, so S's `Ready` wait times
+/// out. Aborting would kill N and leave nothing serving (O is gone and cannot
+/// resume), so S returns an error and leaves N running; N's `Ready` write then
+/// fails (S has returned), and N, which holds the flock, takes over.
+#[test]
+fn ready_timeout_with_o_gone_leaves_the_successor_to_take_over() {
+    let fx = fixture!();
+    let primitive = fx
+        .cold_start_primitive()
+        .crash_at(points::O_AFTER_SEAL_COMPLETE_SENT)
+        .spawn(SPAWN);
+
+    let exit = fx
+        .perform_handoff()
+        .deadline(Duration::from_millis(500))
+        .ready_delay(Duration::from_secs(3))
+        .run(HANDOFF);
+    assert_eq!(
+        exit.status.code(),
+        Some(3),
+        "S gives up on Ready with an error: {:?}",
+        exit.status
+    );
+    primitive.wait_exit(Duration::from_secs(3));
+
+    assert!(
+        fx.wait_marker("successor-ready", Duration::from_secs(10)),
+        "N must outlive S's timeout and take over"
+    );
+    let n_pid: u32 = read_marker_value(&fx.markers, "successor-pid")
+        .expect("successor wrote its pid")
+        .parse()
+        .expect("pid is a u32");
+    match fx.flock_state() {
+        FlockState::Held { pid, alive: true } => assert_eq!(pid as u32, n_pid),
+        other => panic!("N must hold the flock: {other:?}"),
+    }
+    assert!(fx.control_socket_serves());
+}
+
+/// L3: S crashes right after `Begin`; O recovers and serves again. N is an
+/// orphan that reaches the flock late and then waits for it (a consumer that
+/// does), so it would take it the moment the next handoff's O releases it, and
+/// that handoff would fail. The restarted supervisor settles the old handoff
+/// first: it waits until an incumbent answers (O), sees that N is not that
+/// incumbent, and kills N.
+#[test]
+fn restarted_supervisor_reaps_the_orphaned_successor() {
+    let fx = fixture!();
+    // A slow seal keeps the flock held through the second handoff long enough
+    // for the orphan to be polling when O releases it.
+    let primitive = fx
+        .cold_start_primitive()
+        .seal_delay(Duration::from_millis(600))
+        .spawn(SPAWN);
+    let o_pid = primitive.pid;
+
+    let exit = fx
+        .perform_handoff()
+        .crash_supervisor_at(points::S_AFTER_BEGIN_SENT)
+        .successor_waits_for_flock()
+        .run(HANDOFF);
+    exit.assert_crashed_at(&fx, points::S_AFTER_BEGIN_SENT);
+    assert!(fx.wait_marker("successor-begin", Duration::from_secs(3)));
+    let n1_pid: u32 = read_marker_value(&fx.markers, "successor-pid")
+        .expect("successor wrote its pid")
+        .parse()
+        .expect("pid is a u32");
+
+    // O saw EOF, took the flock back and resumed; N1 is alive and waiting.
+    assert!(fx.wait_marker("resume-called", Duration::from_secs(3)));
+    match fx.flock_state() {
+        FlockState::Held { pid, alive: true } => assert_eq!(pid as u32, o_pid),
+        other => panic!("O must hold the flock: {other:?}"),
+    }
+
+    // A fresh supervisor: resume_from_journal (which kills N1), then a handoff.
+    let second = fx.perform_handoff().run(HANDOFF);
+    second.assert_clean_exit();
+    assert!(fx.marker_exists("supervisor-resume-from-journal"));
+    assert!(fx.marker_exists("supervisor-committed"));
+    let n2_pid: u32 = read_marker_value(&fx.markers, "successor-pid")
+        .expect("successor wrote its pid")
+        .parse()
+        .expect("pid is a u32");
+    assert_ne!(n1_pid, n2_pid);
+    match fx.flock_state() {
+        FlockState::Held { pid, alive: true } => assert_eq!(
+            pid as u32, n2_pid,
+            "the second handoff's N, not the orphan (pid {n1_pid}), is the incumbent"
+        ),
+        other => panic!("flock not held by live N2: {other:?}"),
     }
 }
 
@@ -658,6 +771,75 @@ fn successor_crashes_before_ready() {
     }
     assert!(!fx.journal_present());
     assert!(fx.marker_exists("supervisor-aborted"));
+}
+
+/// N dies right after writing `Ready`, before S reads it (S is held at the
+/// read). The buffered `Ready` is still there, but a commit would leave
+/// nothing serving once O exits: S checks N first, aborts, and O resumes.
+#[test]
+fn successor_dies_after_ready_before_s_reads_it() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().spawn(SPAWN);
+    let o_pid = primitive.pid;
+
+    let exit = fx
+        .perform_handoff()
+        .crash_successor_at(points::N_AFTER_READY_SENT)
+        .stall_supervisor_at(points::S_AFTER_READY_RECV, Duration::from_millis(800))
+        .run(HANDOFF);
+    assert_eq!(
+        exit.status.code(),
+        Some(2),
+        "S must abort over a dead N, not commit it: {:?}",
+        exit.status
+    );
+    assert!(fx.marker_exists("crashed-successor"));
+    assert!(!fx.marker_exists("supervisor-committed"));
+
+    assert!(primitive.alive(), "O must not exit: nothing committed it");
+    assert!(fx.wait_marker("resume-called", Duration::from_secs(3)));
+    match fx.flock_state() {
+        FlockState::Held { pid, alive: true } => assert_eq!(pid as u32, o_pid),
+        other => panic!("flock not held by live O: {other:?}"),
+    }
+    assert!(!fx.journal_present());
+}
+
+/// N crashes before `Ready`, S aborts and tells O to resume, and O's
+/// `resume_after_abort` fails. O cannot serve, so it exits (fail closed) and
+/// tells S: the handoff ends in an error naming the failed resume, never in
+/// `committed: false` over an incumbent that is gone.
+#[test]
+fn successor_crashes_before_ready_and_o_cannot_resume() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().resume_fails().spawn(SPAWN);
+
+    let exit = fx
+        .perform_handoff()
+        .crash_successor_at(primitive_points::N_BEFORE_ANNOUNCE_READY)
+        .run(HANDOFF);
+    assert_eq!(
+        exit.status.code(),
+        Some(3),
+        "perform_handoff must return Err, got {:?}",
+        exit.status
+    );
+    let log = format!("{}{}", exit.stdout, exit.stderr);
+    assert!(
+        log.contains("could not resume"),
+        "the error names the failed resume: {log}"
+    );
+    assert!(!fx.marker_exists("supervisor-aborted"));
+
+    // O exited rather than serve with a writer it could not reopen.
+    assert!(fx.marker_exists("resume-called"));
+    let o_exit = primitive.wait_exit(Duration::from_secs(5));
+    assert!(
+        o_exit.status.code().is_some_and(|c| c != 0),
+        "O must exit with an error after a failed resume: {:?}",
+        o_exit.status
+    );
+    assert!(matches!(fx.flock_state(), FlockState::Free));
 }
 
 // ----------------------------------------------------------------- incumbent

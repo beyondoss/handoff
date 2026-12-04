@@ -558,8 +558,17 @@ mod tests {
                 handoff_id: id,
                 reason: r,
             }),
-            handoff_id.prop_map(|id| Message::ResumeAfterAbort { handoff_id: id }),
+            handoff_id
+                .clone()
+                .prop_map(|id| Message::ResumeAfterAbort { handoff_id: id }),
             any::<u64>().prop_map(|ts| Message::Heartbeat { ts_ms: ts }),
+            handoff_id
+                .clone()
+                .prop_map(|id| Message::Resumed { handoff_id: id }),
+            (handoff_id, reason).prop_map(|(id, e)| Message::ResumeFailed {
+                handoff_id: id,
+                error: e,
+            }),
         ]
     }
 }
