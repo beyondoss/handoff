@@ -341,11 +341,12 @@ pub fn detect_role() -> Result<Role> {
             value: format!("fd {sock_fd} is not an open socket"),
         });
     }
-    // The control socket needs the same normalization as the listeners: it
-    // must not leak into subprocesses (a leaked copy holds the supervisor's
-    // EOF open, hiding our death from it) and the protocol code assumes
-    // blocking reads.
-    normalize_inherited_fd(sock_fd, "control socket");
+    // The control socket must not leak into subprocesses (a leaked copy holds
+    // the supervisor's EOF open, hiding our death from it), and the protocol
+    // code assumes blocking reads. Clearing `O_NONBLOCK` is safe here and only
+    // here: the supervisor closed its copy of this socketpair end after the
+    // spawn, so no other process shares its open file description.
+    adopt_control_fd(sock_fd);
 
     // SAFETY: the supervisor handed us this FD via `fork+exec` and we have
     // just confirmed it is an open socket. It's owned by us from here on.
@@ -356,15 +357,31 @@ pub fn detect_role() -> Result<Role> {
     Ok(Role::Successor(Successor { control, inherited }))
 }
 
-/// Re-arm `FD_CLOEXEC` and clear `O_NONBLOCK` on an adopted descriptor.
-/// Best-effort: a failure is logged and the descriptor is still usable, just
-/// with the inherited flag state.
-fn normalize_inherited_fd(fd: RawFd, what: &str) {
+/// Re-arm `FD_CLOEXEC` on an inherited listener, and nothing else.
+///
+/// `O_NONBLOCK` is a status flag of the *open file description*, which the
+/// listener shares with the incumbent (and the supervisor) across `fork` and
+/// `execve`. Changing it here would change it under the incumbent while it is
+/// still serving: clearing it turned an async runtime's accept loop blocking
+/// and stalled the incumbent's drain. The listener's blocking mode is the
+/// owners' contract, so the successor leaves it as it found it.
+/// `FD_CLOEXEC` is per descriptor and safe to set. Best-effort: a failure is
+/// logged and the descriptor is still usable.
+fn adopt_listener_fd(fd: RawFd) {
     if let Err(e) = sock::set_cloexec(fd) {
-        tracing::warn!(fd, error = %e, "could not re-arm FD_CLOEXEC on inherited {what}");
+        tracing::warn!(fd, error = %e, "could not re-arm FD_CLOEXEC on inherited listener");
+    }
+}
+
+/// Re-arm `FD_CLOEXEC` and clear `O_NONBLOCK` on the successor's end of the
+/// control socketpair, which no other process holds once the supervisor has
+/// dropped its copy. Best-effort, as above.
+fn adopt_control_fd(fd: RawFd) {
+    if let Err(e) = sock::set_cloexec(fd) {
+        tracing::warn!(fd, error = %e, "could not re-arm FD_CLOEXEC on the control socket");
     }
     if let Err(e) = sock::clear_nonblocking(fd) {
-        tracing::warn!(fd, error = %e, "could not clear O_NONBLOCK on inherited {what}");
+        tracing::warn!(fd, error = %e, "could not clear O_NONBLOCK on the control socket");
     }
 }
 
@@ -412,7 +429,7 @@ fn read_inherited_listeners() -> InheritedListeners {
             );
             continue;
         }
-        normalize_inherited_fd(fd, "listener");
+        adopt_listener_fd(fd);
         map.insert(name, fd);
     }
     InheritedListeners { listeners: map }
@@ -652,6 +669,38 @@ impl Drop for HeartbeatGuard<'_> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The successor must not change the blocking mode of a listener it
+    /// shares with the incumbent: `O_NONBLOCK` lives on the open file
+    /// description, so a change would land on the incumbent's accept loop too.
+    #[test]
+    fn adopting_a_listener_leaves_the_shared_blocking_mode_alone() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let incumbent = std::os::unix::net::UnixListener::bind(dir.path().join("l.sock")).unwrap();
+        incumbent.set_nonblocking(true).unwrap();
+        // What the successor holds after fork+exec: another descriptor on the
+        // same open file description.
+        // SAFETY: duplicating a live descriptor we own.
+        let inherited = unsafe { libc::dup(incumbent.as_raw_fd()) };
+        assert!(inherited >= 0);
+        // SAFETY: clearing FD_CLOEXEC on the duplicate, as `dup2` before exec does.
+        unsafe { libc::fcntl(inherited, libc::F_SETFD, 0) };
+
+        adopt_listener_fd(inherited);
+
+        // SAFETY: probing flags on live descriptors we own.
+        let shared = unsafe { libc::fcntl(incumbent.as_raw_fd(), libc::F_GETFL) };
+        let fd_flags = unsafe { libc::fcntl(inherited, libc::F_GETFD) };
+        assert_ne!(
+            shared & libc::O_NONBLOCK,
+            0,
+            "the incumbent's listener went blocking"
+        );
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC not re-armed");
+        // SAFETY: closing the duplicate we created.
+        unsafe { libc::close(inherited) };
+    }
     use std::os::fd::AsRawFd;
 
     use super::*;
