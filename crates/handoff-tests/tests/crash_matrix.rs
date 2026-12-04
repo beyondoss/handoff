@@ -388,6 +388,41 @@ fn supervisor_crashes_after_begin_sent_converges() {
     assert!(!fx.journal_present());
 }
 
+/// L1 counterexample from `crates/handoff/tests/protocol_model.rs`: S crashes
+/// right after `Begin`, N holds the flock through a slow init (longer than
+/// O's `RESUME_FLOCK_TIMEOUT` of 2s), then its `Ready` write fails (S is
+/// gone) and N exits. O gave up re-acquiring the flock at 2s and exited. The
+/// system must still end with one live incumbent; today neither is left.
+///
+/// Ignored because it fails: it documents a known bug (run with `--ignored`).
+#[test]
+#[ignore = "known bug: O gives up at 2s while a slow N holds the flock, then N exits (model counterexample L1)"]
+fn supervisor_crashes_after_begin_with_slow_successor_converges() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().spawn(SPAWN);
+    let o_pid = primitive.pid;
+
+    let exit = fx
+        .perform_handoff()
+        .crash_supervisor_at(points::S_AFTER_BEGIN_SENT)
+        .ready_delay(Duration::from_secs(5))
+        .run(HANDOFF);
+    exit.assert_crashed_at(&fx, points::S_AFTER_BEGIN_SENT);
+    assert!(fx.wait_marker("successor-begin", Duration::from_secs(3)));
+
+    // Let O's 2s recovery window and N's 5s init both run out.
+    std::thread::sleep(Duration::from_secs(8));
+
+    match fx.flock_state() {
+        FlockState::Held { alive: true, .. } => {}
+        other => panic!(
+            "neither O (pid {o_pid}) nor N serves after S crashed after Begin with a slow \
+             successor: flock {other:?}, successor-ready={}",
+            fx.marker_exists("successor-ready")
+        ),
+    }
+}
+
 /// S crashes after receiving `Ready` but before sending `Commit`. N has
 /// already taken over (it called `announce_and_bind`, which acquires the
 /// flock and rebinds the control socket) by the time S reads `Ready`. So
