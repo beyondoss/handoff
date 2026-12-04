@@ -90,6 +90,32 @@ jobs:
         # scenario takes <100ms.
         run: cargo test -p handoff-tests --test crash_matrix --test happy_path -- --test-threads=1 --nocapture
 
+  mixed-version:
+    name: Mixed versions (0.1.4 against this build)
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.1.4
+          path: v014
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            v014
+      - name: Build the 0.1.4 fixture binaries
+        working-directory: v014
+        run: cargo build -p handoff-tests --bins
+      - name: Run the mixed-version handoffs
+        env:
+          HANDOFF_V014_BIN_DIR: ${{ github.workspace }}/v014/target/debug
+          RUST_LOG: warn
+        run: cargo test -p handoff-tests --test mixed_version -- --ignored --test-threads=1
+
   flake-detection:
     name: Flake detection (crash matrix × 20)
     runs-on: ubuntu-latest

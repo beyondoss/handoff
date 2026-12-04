@@ -4,7 +4,8 @@
 //! 1 and must still commit, and must still abort cleanly.
 //!
 //! These need the 0.1.4 fixture binaries, which this workspace cannot build
-//! (it is 0.2.x), so they are `#[ignore]`d. Build them from the `v0.1.4` tag
+//! (it is 0.2.x), so they are `#[ignore]`d here and run by CI's
+//! `mixed-version` job. Locally, build them from the `v0.1.4` tag
 //! (`cargo build -p handoff-tests --bins` in a checkout of it) and run
 //!
 //! ```text
