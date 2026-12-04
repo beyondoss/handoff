@@ -173,6 +173,14 @@ impl ChildGuard {
             .expect("BUG: ChildGuard inner Child missing — constructor invariant violated")
     }
 
+    /// Has the child exited? A non-blocking `waitpid`; an error is read as
+    /// "still there", so the commit path never aborts on a failed probe.
+    fn has_exited(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+    }
+
     /// Kill + reap explicitly so the caller can log the result.
     fn kill_and_reap(mut self) {
         if let Some(mut c) = self.child.take() {
@@ -785,6 +793,19 @@ impl Run<'_> {
                     if let Some(guard) = self.guard.take() {
                         guard.kill_and_reap();
                     }
+                    None
+                }
+                sk::Action::CheckChild => {
+                    let exited = self.guard.as_mut().is_some_and(ChildGuard::has_exited);
+                    Some(if exited {
+                        sk::Event::ChildDead
+                    } else {
+                        sk::Event::ChildAlive
+                    })
+                }
+                sk::Action::ForgetChild => {
+                    // Already exited and reaped by `has_exited`.
+                    drop(self.guard.take());
                     None
                 }
                 sk::Action::DisarmChild => {

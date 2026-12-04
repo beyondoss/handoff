@@ -3,6 +3,7 @@
 //! What the consumer does between `Begin` and `announce_*` (take the flock,
 //! open state) is the consumer's, not the kernel's.
 
+use crate::crash::points;
 use crate::drainable::ReadinessSnapshot;
 use crate::protocol::{
     Capabilities, HandoffId, Message, PROTO_MAX, PROTO_MIN, ProtoVersion, Side, short_name,
@@ -85,6 +86,8 @@ pub enum Action {
     Begun,
     /// `Ready` is on the wire: `announce_ready` returns `Ok`.
     Announced,
+    /// Crash-injection point (test builds only).
+    Crash(&'static str),
     /// The step failed: the call returns this error.
     Fail(Failure),
 }
@@ -166,6 +169,7 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
                     advertised_revision_per_shard: snap.advertised_revision_per_shard,
                 },
             });
+            a.push(Action::Crash(points::N_AFTER_READY_SENT));
             a.push(Action::Announced);
             s.wait = Wait::Announced;
         }

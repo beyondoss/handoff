@@ -660,6 +660,38 @@ fn successor_crashes_before_ready() {
     assert!(fx.marker_exists("supervisor-aborted"));
 }
 
+/// N dies right after writing `Ready`, before S reads it (S is held at the
+/// read). The buffered `Ready` is still there, but a commit would leave
+/// nothing serving once O exits: S checks N first, aborts, and O resumes.
+#[test]
+fn successor_dies_after_ready_before_s_reads_it() {
+    let fx = fixture!();
+    let primitive = fx.cold_start_primitive().spawn(SPAWN);
+    let o_pid = primitive.pid;
+
+    let exit = fx
+        .perform_handoff()
+        .crash_successor_at(points::N_AFTER_READY_SENT)
+        .stall_supervisor_at(points::S_AFTER_READY_RECV, Duration::from_millis(800))
+        .run(HANDOFF);
+    assert_eq!(
+        exit.status.code(),
+        Some(2),
+        "S must abort over a dead N, not commit it: {:?}",
+        exit.status
+    );
+    assert!(fx.marker_exists("crashed-successor"));
+    assert!(!fx.marker_exists("supervisor-committed"));
+
+    assert!(primitive.alive(), "O must not exit: nothing committed it");
+    assert!(fx.wait_marker("resume-called", Duration::from_secs(3)));
+    match fx.flock_state() {
+        FlockState::Held { pid, alive: true } => assert_eq!(pid as u32, o_pid),
+        other => panic!("flock not held by live O: {other:?}"),
+    }
+    assert!(!fx.journal_present());
+}
+
 /// N crashes before `Ready`, S aborts and tells O to resume, and O's
 /// `resume_after_abort` fails. O cannot serve, so it exits (fail closed) and
 /// tells S: the handoff ends in an error naming the failed resume, never in

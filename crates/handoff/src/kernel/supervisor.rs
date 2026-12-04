@@ -79,6 +79,10 @@ pub enum Action {
     ReadMore,
     /// Kill and reap N.
     KillChild,
+    /// Has N already exited? Result-yielding: `ChildAlive` or `ChildDead`.
+    CheckChild,
+    /// N has exited and been reaped: drop it. Nothing to kill.
+    ForgetChild,
     /// Hand N to the caller; it is now the new incumbent.
     DisarmChild,
     Crash(&'static str),
@@ -98,6 +102,10 @@ pub enum Event {
     JournalFailed,
     SendFailed(String),
     Recv(Message),
+    /// `CheckChild`: N is still running.
+    ChildAlive,
+    /// `CheckChild`: N has exited.
+    ChildDead,
     ReadFailed(String),
     /// A read gave up: the wall-clock budget elapsed, or the peer was silent
     /// past the liveness bound (`wall_clock == false`).
@@ -116,6 +124,8 @@ pub enum Wait {
     ReadSeal,
     /// `Begin` was sent (or its send failed) and `Ready` is being awaited.
     ReadReady,
+    /// `Ready` arrived; N is checked before it is committed.
+    CheckReady,
     /// The abort tail on a link without acks: `ResumeAfterAbort` to O,
     /// journal, clear.
     AbortTail,
@@ -187,6 +197,17 @@ fn abort_and_clear(s: &mut State, a: &mut Vec<Action>, reason: &str, done: Done)
 fn abort_after_begin(s: &mut State, a: &mut Vec<Action>, reason: String) {
     abort_n(a, s.id, &reason);
     a.push(Action::KillChild);
+    abort_tail(s, a, reason);
+}
+
+/// `abort_after_begin` for an N that has already exited: there is nothing to
+/// abort or kill, and O still has to be told to resume.
+fn abort_after_dead_child(s: &mut State, a: &mut Vec<Action>) {
+    a.push(Action::ForgetChild);
+    abort_tail(s, a, "successor exited after Ready".to_string());
+}
+
+fn abort_tail(s: &mut State, a: &mut Vec<Action>, reason: String) {
     s.child_armed = false;
     a.push(Action::Send(
         Peer::O,
@@ -207,7 +228,6 @@ fn abort_after_begin(s: &mut State, a: &mut Vec<Action>, reason: String) {
 }
 
 fn commit(s: &mut State, a: &mut Vec<Action>) {
-    a.push(Action::Crash(points::S_AFTER_READY_RECV));
     // Disarm before the Commit write: a dead O must not get N killed.
     a.push(Action::DisarmChild);
     s.child_armed = false;
@@ -338,7 +358,15 @@ pub fn step(mut s: State, ev: Event) -> (State, Vec<Action>) {
             Event::Recv(Message::Ready {
                 handoff_id: got, ..
             }),
-        ) if got == id => commit(&mut s, &mut a),
+        ) if got == id => {
+            a.push(Action::Crash(points::S_AFTER_READY_RECV));
+            // N may have died after writing `Ready`: a commit over a dead N
+            // leaves nothing serving once O exits.
+            a.push(Action::CheckChild);
+            s.wait = Wait::CheckReady;
+        }
+        (Wait::CheckReady, Event::ChildAlive) => commit(&mut s, &mut a),
+        (Wait::CheckReady, Event::ChildDead) => abort_after_dead_child(&mut s, &mut a),
         (
             Wait::ReadReady,
             Event::Recv(Message::Ready {

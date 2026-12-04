@@ -245,6 +245,7 @@ enum Act {
     SSpawnFail,
     SHelloOk,
     SHelloFail,
+    SCheckChild,
     SExec { fail: bool, what: String },
     SRecv,
     SEof,
@@ -287,10 +288,6 @@ struct Proto {
     slow_restart: bool,
     /// Only inject this stale frame kind (all when `None`).
     only_stale: Option<&'static str>,
-    /// Probe-only: no process crashes in the gap between N writing `Ready`
-    /// and S reading it, so the mutant sweep can see L1 where that race (P10,
-    /// L1) would otherwise already be red.
-    ready_gap_safe: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +521,7 @@ impl Proto {
                     sk::Action::SpawnN => {
                         out.push(Act::SSpawnOk);
                     }
+                    sk::Action::CheckChild => out.push(Act::SCheckChild),
                     sk::Action::HelloN => {
                         if w.ps[w.n_idx].alive {
                             out.push(Act::SHelloOk);
@@ -872,8 +870,7 @@ impl Model for Proto {
                 out.push(Act::Crash(Who::S));
             }
             for p in 0..MAX_PROCS {
-                let in_ready_gap = w.ps[p].ready_sent && p == w.n_idx && !w.s.got_ready;
-                if w.ps[p].alive && !(self.ready_gap_safe && in_ready_gap) {
+                if w.ps[p].alive {
                     out.push(Act::Crash(Who::P(p)));
                 }
             }
@@ -955,6 +952,18 @@ impl Model for Proto {
             Act::SHelloFail => {
                 w.s.q.remove(0);
                 s_feed(&mut w, sk::Event::StepFailed);
+            }
+            Act::SCheckChild => {
+                w.s.q.remove(0);
+                let alive = w.ps[w.n_idx].alive;
+                s_feed(
+                    &mut w,
+                    if alive {
+                        sk::Event::ChildAlive
+                    } else {
+                        sk::Event::ChildDead
+                    },
+                );
             }
             Act::SExec { fail, .. } => {
                 let head = w.s.q.remove(0);
@@ -1165,7 +1174,7 @@ impl Model for Proto {
                         }
                     }
                     nk::Action::Announced => w.ps[p].announced = true,
-                    nk::Action::Handshook | nk::Action::Begun => {}
+                    nk::Action::Handshook | nk::Action::Begun | nk::Action::Crash(_) => {}
                     nk::Action::Fail(_) => kill(&mut w, p),
                     nk::Action::ReadFrame => unreachable!(),
                 }
@@ -1445,6 +1454,8 @@ impl Proto {
                     w.viol |= V_P4;
                 }
             }
+            // N exited on its own and was reaped: nothing is killed.
+            sk::Action::ForgetChild => {}
             sk::Action::Return(done) => {
                 w.s.outcome = Some(done);
                 w.s.k = None;
@@ -1454,6 +1465,7 @@ impl Proto {
             sk::Action::ConnectO
             | sk::Action::SpawnN
             | sk::Action::HelloN
+            | sk::Action::CheckChild
             | sk::Action::Read { .. }
             | sk::Action::ReadMore => unreachable!("result-yielding action executed as SExec"),
         }
@@ -1610,7 +1622,6 @@ fn main_cfg() -> Proto {
         prompt_n: false,
         slow_restart: false,
         only_stale: None,
-        ready_gap_safe: false,
     }
 }
 
@@ -1621,8 +1632,6 @@ const KNOWN_MAIN: &[&str] = &[
     // O's recovery waits 2s for a flock that a slow N holds, then exits; N's
     // Ready write then fails (S is gone) and N exits too.
     "L1 single-crash-converges",
-    // N dies between writing Ready and S reading it: S commits a dead N.
-    "P10 reported-state-true",
     // N wrote Ready and rebound the control socket, S timed out before
     // reading it and killed N: O serves behind a dead N's socket.
     "L2b abort-restores-control-socket",
@@ -1652,8 +1661,7 @@ fn model_one_handoff_resume_hook_infallible() {
 }
 
 /// Timeouts fire only when nothing else can progress (a 2s flock wait never
-/// races a live N). What remains red is N dying between writing `Ready` and
-/// S reading it: S commits and N is gone (P10, L1).
+/// races a live N): L1 holds, which pins the L1 counterexample on that race.
 #[test]
 fn model_one_handoff_fair_timeouts() {
     check(
@@ -1663,7 +1671,7 @@ fn model_one_handoff_fair_timeouts() {
             resume_err: false,
             ..main_cfg()
         },
-        &["P10 reported-state-true", "L1 single-crash-converges"],
+        &[],
         &[
             "reach: aborted after Begin, O resumed",
             "reach: aborted, O's resume hook failed",
@@ -1744,7 +1752,7 @@ fn model_retry_slow_restart() {
             resume_err: false,
             ..main_cfg()
         },
-        &["P10 reported-state-true", "L1 single-crash-converges"],
+        &[],
         &[
             "reach: aborted after SealFailed",
             "reach: aborted after Begin, O resumed",
@@ -1771,14 +1779,9 @@ fn model_retry_after_restart() {
             ..main_cfg()
         },
         &[
-            // N died between writing `Ready` and S reading it.
-            "L1 single-crash-converges",
             // S restarted, its first handoff's N (alive, orphaned) takes the
             // flock when the second handoff's O releases it.
             "L3 retry-completes",
-            // The second handoff aborts and reports committed:false while the
-            // orphan N from the first is the one serving.
-            "P10 reported-state-true",
         ],
         &[
             "reach: aborted after SealFailed",
@@ -1817,20 +1820,6 @@ fn probe_configs() {
     probe("main", main_cfg());
     probe("infallible", infallible.clone());
     probe("fair", fair.clone());
-    probe(
-        "main-ready-gap-safe",
-        Proto {
-            ready_gap_safe: true,
-            ..main_cfg()
-        },
-    );
-    probe(
-        "fair-ready-gap-safe",
-        Proto {
-            ready_gap_safe: true,
-            ..fair.clone()
-        },
-    );
     for kind in [
         "SealRequest",
         "Commit",

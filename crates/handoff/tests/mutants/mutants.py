@@ -43,6 +43,8 @@ mutant("M9", ["P9", "P9b"], "incumbent.rs", """        (Wait::SealFailedResume, 
 
 mutant("M9b", ["P9"], "incumbent.rs", """        (Wait::SealFailedResume, Event::ResumeErr(e)) => resume_failed(&mut s, &mut a, e, None),""", """        (Wait::SealFailedResume, Event::ResumeErr(_)) => fail(&mut s, &mut a, Reason::Hook),""")
 
+mutant("M10c", ["P10"], "supervisor.rs", """        (Wait::CheckReady, Event::ChildDead) => abort_after_dead_child(&mut s, &mut a),""", """        (Wait::CheckReady, Event::ChildDead) => commit(&mut s, &mut a),""")
+
 mutant("M10", ["P10"], "supervisor.rs", """abort_and_clear(&mut s, &mut a, &reason, Done::Aborted(reason.clone()));""", """abort_and_clear(&mut s, &mut a, &reason, Done::Committed);""")
 
 mutant("M11", ["L1"], "incumbent.rs", """            if s.session.sealed {

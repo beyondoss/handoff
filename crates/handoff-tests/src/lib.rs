@@ -156,6 +156,7 @@ impl Fixture {
             drain_grace_ms: None,
             deadline_ms: None,
             ready_delay_ms: None,
+            stall: None,
         }
     }
 
@@ -360,6 +361,7 @@ pub struct SupervisorBuilder<'a> {
     drain_grace_ms: Option<u64>,
     deadline_ms: Option<u64>,
     ready_delay_ms: Option<u64>,
+    stall: Option<(&'static str, Duration)>,
 }
 
 impl SupervisorBuilder<'_> {
@@ -374,6 +376,13 @@ impl SupervisorBuilder<'_> {
     /// [`primitive_points`] constant prefixed `N_*`.
     pub fn crash_successor_at(mut self, point: &'static str) -> Self {
         self.crash_at_successor = Some(point);
+        self
+    }
+
+    /// Hold the supervisor at the named point for `delay` (it does not
+    /// crash): lets another process act in the gap, deterministically.
+    pub fn stall_supervisor_at(mut self, point: &'static str, delay: Duration) -> Self {
+        self.stall = Some((point, delay));
         self
     }
 
@@ -440,6 +449,10 @@ impl SupervisorBuilder<'_> {
             .stdin(Stdio::null())
             .stdout(open_log(&log_path))
             .stderr(open_log(&log_path));
+        if let Some((point, delay)) = self.stall {
+            cmd.env("HANDOFF_STALL_AT", point)
+                .env("HANDOFF_STALL_MS", delay.as_millis().to_string());
+        }
 
         let mut child = cmd.spawn().expect("spawn test supervisor");
         let exit_status = wait_with_timeout(&mut child, timeout)

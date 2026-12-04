@@ -60,6 +60,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::crash_here;
 use crate::drainable::ReadinessSnapshot;
 use crate::error::{Error, Result};
 use crate::frame::{read_message, write_frame};
@@ -229,6 +230,10 @@ fn drive(control: &mut UnixStream, kernel: &mut nk::State, event: nk::Event) -> 
                     Some(nk::Event::ReadFailed)
                 }
             },
+            nk::Action::Crash(point) => {
+                crash_here!(point);
+                None
+            }
             done @ (nk::Action::Handshook | nk::Action::Begun | nk::Action::Announced) => {
                 return Ok(done);
             }

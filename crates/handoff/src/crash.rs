@@ -55,6 +55,9 @@ pub mod points {
     pub const S_AFTER_COMMIT_SENT: &str = "s-after-commit-sent";
     pub const S_AFTER_JOURNAL_CLEAR: &str = "s-after-journal-clear";
 
+    // Successor side — `announce_ready` in `role.rs`.
+    pub const N_AFTER_READY_SENT: &str = "n-after-ready-sent";
+
     // Incumbent side — `run_session_loop` in `incumbent.rs`.
     pub const O_AFTER_DRAINED_SENT: &str = "o-after-drained-sent";
     pub const O_AFTER_SEAL_FLOCK_RELEASED: &str = "o-after-seal-flock-released";
@@ -79,6 +82,16 @@ pub fn maybe_crash(point: &str) {
         // module aren't flagged as `unused_imports` when the feature is off.
         let _ = point;
         return;
+    }
+    // `HANDOFF_STALL_AT=<point>` with `HANDOFF_STALL_MS=<n>` holds the process
+    // at the point instead of killing it, so a test can let another process
+    // act in the gap.
+    if std::env::var("HANDOFF_STALL_AT").is_ok_and(|v| v == point)
+        && let Some(ms) = std::env::var("HANDOFF_STALL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let want = match std::env::var("HANDOFF_CRASH_AT") {
         Ok(v) => v,
