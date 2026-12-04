@@ -77,10 +77,7 @@ fn o_reaps_a_hung_successor_after_the_supervisor_is_lost() {
 /// by start id), takes the flock and serves.
 #[test]
 fn a_cold_start_reaps_a_hung_successor_that_outlived_the_incumbent() {
-    // The checker's world has one cold start (the original incumbent's): a
-    // second one, started after the first died, has no slot there. The model
-    // covers this scenario (`model_cold_start_reaps_hung_successor*`).
-    let fx = fixture!().without_trace_check();
+    let fx = fixture!();
     let o = fx
         .cold_start_primitive()
         .crash_at(points::O_AFTER_SEAL_COMPLETE_SENT)

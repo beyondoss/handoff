@@ -55,6 +55,13 @@ pub enum Rec {
         state: sk::State,
         actions: Vec<sk::Action>,
     },
+    /// `ik::State::cold_start`: a process begins an incumbent's chain at the
+    /// cold start's first state (`acquire_cold_start`).
+    IStart {
+        t: u64,
+        state: ik::State,
+        actions: Vec<ik::Action>,
+    },
     /// `sk::resume::start`.
     RStart {
         t: u64,

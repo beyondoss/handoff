@@ -131,6 +131,14 @@ fn mask(s: &str) -> String {
     out
 }
 
+/// An action only a cold start runs, or the exit that ends it.
+fn is_cold_act(a: &ik::Action) -> bool {
+    matches!(
+        a,
+        ik::Action::ColdTry | ik::Action::Exit(ik::ExitKind::ColdStarted)
+    )
+}
+
 /// Which stream: 0 is S, then one per process slot, then one per slot's
 /// heartbeat thread.
 const S: usize = 0;
@@ -201,6 +209,8 @@ struct Ctx {
     s_bounds: Vec<usize>,
     /// Items of P0's stream before this index are its cold start.
     p0_silent: usize,
+    /// A cold start ran in slot `COLD` after the original incumbent died.
+    cold: bool,
     /// Spawn time per slot (a successor that left no records still died after).
     spawn_t: [u64; MAX_PROCS],
 }
@@ -247,7 +257,7 @@ fn span(item: &Item) -> (u64, u64) {
         Item::NExec(e) => (e.pre, e.post.unwrap_or(e.pre)),
         Item::SExec(e) => (e.pre, e.post.unwrap_or(e.pre)),
         Item::RExec(e) => (e.pre, e.post.unwrap_or(e.pre)),
-        Item::SStart { t, .. } | Item::RStart { t, .. } => (*t, *t),
+        Item::SStart { t, .. } | Item::RStart { t, .. } | Item::IStart { t, .. } => (*t, *t),
         Item::Lock { pre, post, .. } | Item::Bind { pre, post, .. } => (*pre, *post),
     }
 }
@@ -307,14 +317,25 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
             by_slot[k] = Some(rest.remove(at));
         }
     }
-    // What is left is the original incumbent (and nothing else).
-    if rest.len() > 1 {
+    // What is left is the original incumbent, and after it a cold start (the
+    // service manager restarting the unit), which has the last slot.
+    rest.sort_by_key(|p| p.items.first().map_or(0, |i| span(i).0));
+    if rest.len() > 2 || (rest.len() == 2 && by_slot[COLD].is_some()) {
         return Err(format!(
             "processes the model has no slot for: {:?}",
             rest.iter().map(|p| p.pid).collect::<Vec<_>>()
         ));
     }
-    by_slot[0] = rest.pop();
+    by_slot[0] = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.remove(0))
+    };
+    let mut cold = false;
+    if let Some(c) = rest.pop() {
+        by_slot[COLD] = Some(c);
+        cold = true;
+    }
 
     // Ids: the model's `hid(k)` for the k-th handoff.
     let mut ids = vec![];
@@ -376,10 +397,16 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
             hbs[k] = p.heartbeats.clone();
             hbs[k].sort_by_key(|h| h.0);
             if k == 0 {
+                // Its cold start (`acquire_cold_start`'s items and the bind)
+                // is the model's initial state.
                 p0_silent = p
                     .items
                     .iter()
-                    .position(|i| matches!(i, Item::IStep(_) | Item::IExec(_)))
+                    .position(|i| match i {
+                        Item::IStep(_) => true,
+                        Item::IExec(e) => !is_cold_act(&e.act),
+                        _ => false,
+                    })
                     .unwrap_or(p.items.len());
             }
         }
@@ -400,6 +427,8 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
             retry: true,
             proto: proto_v,
             ext: EXT_ALL,
+            cold_start: true,
+            hang_n: true,
             ..main_cfg()
         },
         norm: Norm { ids },
@@ -408,6 +437,7 @@ pub fn run(parsed: Vec<Parsed>) -> Result<(), String> {
         s_silent,
         s_bounds,
         p0_silent,
+        cold,
         spawn_t,
     };
     let w = ctx.proto.init_states().remove(0);
@@ -551,7 +581,31 @@ impl Ctx {
                 Err(e) => stuck.push(format!("{}: {e}", plan.what)),
             }
         }
-        // Nothing went: a process may have died where nobody saw it.
+        // Nothing went: a successor may have hung (it leaves no record), or a
+        // process may have died where nobody saw it.
+        for p in 1..MAX_PROCS {
+            if !(w.ps[p].alive
+                && w.ps[p].succ.is_some()
+                && !w.ps[p].hung
+                && st.cur[slot(p)] == self.streams[slot(p)].len())
+            {
+                continue;
+            }
+            let act = Act::NHang(p);
+            let mut v = vec![];
+            self.proto.actions(&w, &mut v);
+            if !v.contains(&act) {
+                continue;
+            }
+            if let Some(w2) = self.proto.next_state(&w, act) {
+                path.push(format!("(unrecorded hang of P{p})"));
+                let d = self.dfs(w2, st.clone(), seen, best, path);
+                if d {
+                    return true;
+                }
+                path.pop();
+            }
+        }
         for who in self.deaths(&w, &st) {
             let act = Act::Crash(who);
             let lo = match who {
@@ -1073,7 +1127,18 @@ impl Ctx {
         let (lo, hi) = span(item);
         let who = format!("P{p}");
         let silent_prefix = p == 0 && at < self.p0_silent;
+        let is_cold = self.cold && p == COLD;
+        // The original incumbent's cold start is the model's initial state.
+        if silent_prefix && matches!(item, Item::IStart { .. } | Item::IExec(_) | Item::IStep(_)) {
+            return vec![plan(format!("{who}: cold start"), lo, hi, slot(p))];
+        }
         match item {
+            Item::IStart { state, actions, .. } => {
+                let mut pl = plan(format!("{who} starts cold"), lo, hi, slot(p));
+                pl.acts = vec![Mk::Fixed(Act::CStart)];
+                pl.post = vec![Chk::StepI(p, state.clone(), actions.clone())];
+                vec![pl]
+            }
             Item::IStep(s) => match &s.event {
                 ik::Event::Connected { .. } => {
                     stuck.push(format!(
@@ -1160,6 +1225,9 @@ impl Ctx {
                         one(base, Act::OKill(p))
                     }
                     (ik::Action::Rebind, Some(E::RebindOk)) => one(base, Act::ORebind(p)),
+                    (ik::Action::ColdTry, Some(E::AcquireOk | E::ColdHeld { .. })) => {
+                        one(base, Act::OColdTry(p))
+                    }
                     (_, None) => {
                         let mut b = base;
                         b.acts = vec![Mk::OExec { p, fail: false }];
@@ -1253,7 +1321,7 @@ impl Ctx {
                 // A successor's own acquire between `Begin` and `Ready`; a
                 // failed attempt that it retries is not a transition (one that
                 // is the end of it is an unrecorded death).
-                if *ok && !silent_prefix && p > 0 {
+                if *ok && !silent_prefix && p > 0 && !is_cold {
                     pl.acts = vec![Mk::Fixed(Act::NAcquire(p))];
                 }
                 vec![pl]
@@ -1265,7 +1333,7 @@ impl Ctx {
                     hi,
                     slot(p),
                 );
-                if !silent_prefix && p > 0 {
+                if !silent_prefix && p > 0 && !is_cold {
                     pl.acts = vec![Mk::Fixed(if *ok {
                         Act::NBind(p)
                     } else {

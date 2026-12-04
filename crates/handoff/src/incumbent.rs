@@ -916,13 +916,19 @@ pub fn acquire_cold_start(
     let mut held_by = 0;
     let mut last_err: Option<Error> = None;
     let (mut kernel, first) = ik::State::cold_start();
+    #[cfg(feature = "trace")]
+    crate::trace::emit(crate::trace::Rec::IStart {
+        t: crate::trace::now_ns(),
+        state: kernel.clone(),
+        actions: first.clone(),
+    });
     let mut pending: VecDeque<ik::Action> = first.into();
     loop {
         let action = pending
             .pop_front()
             .expect("BUG: incumbent kernel batch ended without a result-yielding action");
-        // Not traced: the conformance checker's world has one cold start (P0's)
-        // and a process that waits out a hung successor is a second one.
+        #[cfg(feature = "trace")]
+        crate::trace::begin(crate::trace::Act::I(action.clone()));
         let event = match action {
             ik::Action::ColdTry => Some(match DataDirLock::acquire(data_dir) {
                 Ok(l) => {
@@ -986,10 +992,10 @@ pub fn acquire_cold_start(
                 unreachable!("BUG: the cold-start kernel emitted a serving action")
             }
         };
+        #[cfg(feature = "trace")]
+        crate::trace::end(event.is_some());
         if let Some(event) = event {
-            let (next, actions) = ik::step(std::mem::take(&mut kernel), event);
-            kernel = next;
-            pending = actions.into();
+            pending = step(&mut kernel, event);
         }
     }
 }
