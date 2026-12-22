@@ -94,6 +94,9 @@ const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// on the in-flight window — not a knob to tune.
 const WIRE_SLACK: Duration = Duration::from_secs(1);
 
+/// The caller's way to build the successor: see [`Supervisor::with_command`].
+type CommandBuilder = Box<dyn Fn(&SpawnSpec) -> std::io::Result<Command> + Send + Sync>;
+
 /// One supervised primitive instance.
 pub struct Supervisor {
     socket_path: PathBuf,
@@ -102,6 +105,7 @@ pub struct Supervisor {
     listener_fds: Vec<(String, RawFd)>,
     journal_path: Option<PathBuf>,
     build_id: Vec<u8>,
+    command: Option<CommandBuilder>,
     /// Serializes `perform_handoff` calls so two threads can't drive
     /// overlapping handoffs against the same incumbent (correctness invariant:
     /// at most one in-flight swap per primitive).
@@ -243,6 +247,7 @@ impl Supervisor {
             listener_fds: Vec::new(),
             journal_path: None,
             build_id: Vec::new(),
+            command: None,
             in_flight: Mutex::new(()),
         })
     }
@@ -269,6 +274,28 @@ impl Supervisor {
 
     pub fn with_build_id(mut self, build_id: Vec<u8>) -> Self {
         self.build_id = build_id;
+        self
+    }
+
+    /// Build the successor's [`Command`] yourself: for a child that needs a
+    /// cleared environment, its own `pre_exec` (a cgroup, an inherited
+    /// descriptor) or piped output. Called once per [`Self::perform_handoff`].
+    ///
+    /// The builder owns the program, arguments, environment and stdio; the
+    /// spec's `binary`, `args` and `env` are only what it is shown. The handoff
+    /// then adds its own variables (`HANDOFF_*`, `LISTEN_*`) and, in a
+    /// `pre_exec` that runs after any the builder registered, places the
+    /// listeners and the control socket at descriptors `3..=3 + listeners`,
+    /// replacing what is there. The builder's own inherited descriptors must be
+    /// above that range.
+    ///
+    /// The [`HandoffOutcome::child`] of a committed handoff is this command's,
+    /// pipes included.
+    pub fn with_command(
+        mut self,
+        build: impl Fn(&SpawnSpec) -> std::io::Result<Command> + Send + Sync + 'static,
+    ) -> Self {
+        self.command = Some(Box::new(build));
         self
     }
 
@@ -666,16 +693,22 @@ impl Supervisor {
     fn spawn_successor(&self, spec: &SpawnSpec, n_sock_fd: RawFd) -> Result<Child> {
         let sock_target_fd = 3 + self.listener_fds.len() as RawFd;
 
-        let mut cmd = Command::new(&spec.binary);
-        cmd.args(&spec.args);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
+        let mut cmd = match &self.command {
+            Some(build) => build(spec)?,
+            None => {
+                let mut cmd = Command::new(&spec.binary);
+                cmd.args(&spec.args);
+                for (k, v) in &spec.env {
+                    cmd.env(k, v);
+                }
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                cmd
+            }
+        };
         cmd.env("HANDOFF_ROLE", "successor");
         cmd.env("HANDOFF_SOCK_FD", sock_target_fd.to_string());
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
 
         // LISTEN_FDS env + FD-shuffle dance. Control socket lands at FD
         // `3 + listener_count` so the successor reads HANDOFF_SOCK_FD from

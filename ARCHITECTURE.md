@@ -164,6 +164,8 @@ ChildGuard (Rust RAII) ──► kills + reaps N on any early return from
 
 The supervisor binds sockets once at cold start and passes them to every child via `pre_exec` FD dup2 (FDs 3, 4, … in `LISTEN_FDS` order). The control socket goes to `FD 3 + len(listeners)`. Each spawned child receives a clean FD table with exactly these FDs preserved; all other FDs are CLOEXEC and close on exec. See `supervisor.rs:spawn_successor()`.
 
+**The caller may build the successor** (`Supervisor::with_command`): a cleared environment, its own `pre_exec` (a cgroup, an inherited descriptor above the range), piped output. The handoff then adds its `HANDOFF_*` and `LISTEN_*` variables and registers the fd `pre_exec` last. Nothing on the wire changes.
+
 The kernel-level socket (and its accept queue) is never closed. Connections arriving during the O→N transition queue in the kernel and N's first `accept()` picks them up. The listen socket never goes "down" from a client's perspective.
 
 **Adoption is validated, not assumed.** `LISTEN_FDS`/`LISTEN_FDNAMES`/`LISTEN_PID` are systemd's variables, so they can reach a process from something other than a handoff supervisor, and `FromRawFd` checks nothing. `role.rs` therefore:

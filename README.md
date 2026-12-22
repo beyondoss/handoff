@@ -180,6 +180,8 @@ use std::time::Duration;
 let sup = Supervisor::new(Path::new("/run/my-daemon/handoff.sock"))?
     .with_listener("http", tcp_listener.as_raw_fd());
 sup.resume_from_journal()?; // clear any prior crash state
+// Optional: build the successor yourself (`.with_command(|spec| ...)`) when it needs
+// a cleared environment, a `pre_exec` of its own or piped output.
 
 let outcome = sup.perform_handoff(SpawnSpec {
     binary: PathBuf::from("/usr/local/bin/my-daemon-v2"),
